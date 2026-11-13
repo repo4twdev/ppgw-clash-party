@@ -1,0 +1,163 @@
+name: Build PPGW x Clash Party Appliance Images
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Appliance release version string'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-rust:
+    name: Build Rust Data Plane (sniffbox & sb-agent)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain & protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler pkg-config libssl-dev
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sniffbox
+
+      - name: Run Rust unit & integration tests
+        working-directory: sniffbox
+        run: |
+          cargo test -p sb-dns -p sb-ppgw -p sb-web -p sb-agent
+
+      - name: Build release binaries
+        working-directory: sniffbox
+        run: |
+          cargo build --release --bin sniffbox --bin sb-agent
+          strip target/release/sniffbox target/release/sb-agent
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-binaries-amd64
+          path: |
+            sniffbox/target/release/sniffbox
+            sniffbox/target/release/sb-agent
+
+  build-clash-party:
+    name: Build Clash Party Gateway Edition (Linux x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: clash-party/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: clash-party/pnpm-lock.yaml
+
+      - name: Install Clash Party dependencies
+        working-directory: clash-party
+        env:
+          npm_config_arch: x64
+          npm_config_target_arch: x64
+        run: |
+          pnpm install --ignore-scripts --no-frozen-lockfile
+          pnpm run ensure:electron
+
+      - name: Prepare Smart/Mihomo Sidecars, LightGBM Model & Bundle App
+        working-directory: clash-party
+        env:
+          npm_config_arch: x64
+          npm_config_target_arch: x64
+        run: |
+          node scripts/prepare.mjs --x64
+          pnpm run typecheck
+          npx electron-vite build
+          npx electron-builder --linux dir --x64 --publish never -c.npmRebuild=false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clash-party-linux-unpacked
+          path: clash-party/dist/linux-unpacked
+          if-no-files-found: error
+
+  build-appliance-images:
+    name: Package Debian 12 BIOS+UEFI Images (.img.gz / .qcow2 / .vmdk / .upd)
+    needs: [build-rust, build-clash-party]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download compiled Rust binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-binaries-amd64
+          path: sniffbox/target/release
+
+      - name: Download unpacked Clash Party Linux app
+        uses: actions/download-artifact@v4
+        with:
+          name: clash-party-linux-unpacked
+          path: clash-party/dist/linux-unpacked
+
+      - name: Restore executable permissions
+        run: |
+          chmod +x sniffbox/target/release/sniffbox sniffbox/target/release/sb-agent
+          chmod +x clash-party/dist/linux-unpacked/mihomo-party clash-party/dist/linux-unpacked/clash-party 2>/dev/null || true
+          chmod +x clash-party/dist/linux-unpacked/resources/sidecar/mihomo* 2>/dev/null || true
+          chmod +x image-builder/scripts/*.sh
+
+      - name: Reclaim runner disk space for OS image packaging
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Build privileged builder Docker image
+        run: |
+          docker build -t ppgw-appliance-builder -f image-builder/Dockerfile.builder image-builder
+
+      - name: Build SquashFS rootfs & multi-format appliance images
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '0.1.0' }}
+        run: |
+          CLEAN_VER="${VERSION#v}"
+          docker run --rm --privileged \
+            -v /dev:/dev \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -e VERSION="${CLEAN_VER}" \
+            ppgw-appliance-builder \
+            /bin/bash -euxc "./image-builder/scripts/build-rootfs.sh && ./image-builder/scripts/build-images.sh"
+
+      - name: Upload Firmware Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppgw-clash-party-firmware
+          path: |
+            image-builder/dist/*.img.gz
+            image-builder/dist/*.qcow2
+            image-builder/dist/*.vmdk
+            image-builder/dist/*.upd
+            image-builder/dist/SHA256SUMS
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            image-builder/dist/*.img.gz
+            image-builder/dist/*.qcow2
+            image-builder/dist/*.vmdk
+            image-builder/dist/*.upd
+            image-builder/dist/SHA256SUMS

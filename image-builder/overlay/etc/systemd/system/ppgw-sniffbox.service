@@ -1,0 +1,17 @@
+[Unit]
+Description=PPGW Transparent DNS, Sniffer & TPROXY Data Plane (sniffbox)
+After=network.target ppgw-agent.service
+Requires=ppgw-agent.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+LimitNOFILE=1048576
+ExecStart=/usr/local/bin/sniffbox -c /etc/ppgw/ppgw.ini
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,63 @@
+#!/bin/sh
+# PPGW x Clash Party Initramfs OverlayFS Boot Orchestrator:
+#   1. First-boot automatic data partition expansion (growpart + resize2fs)
+#   2. Lossless .upd SquashFS atomic swap (/data/upgrade/rootfs.squashfs.new)
+#   3. One-click Factory Reset (/data/.factory-reset -> wipe upperdir)
+#   4. OverlayFS root mount (lower=/mnt/system/rootfs.squashfs, upper=/mnt/data/upper)
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+  prereqs) prereqs; exit 0 ;;
+esac
+
+grep -qw "ppgw_overlay=1" /proc/cmdline || exit 0
+
+SYS_DEV=$(blkid -L PPGW_SYSTEM || true)
+DATA_DEV=$(blkid -L PPGW_DATA || true)
+
+[ -n "$SYS_DEV" ] && [ -n "$DATA_DEV" ] || exit 0
+
+mkdir -p /mnt/system /mnt/data /mnt/lower
+umount "${rootmnt}" 2>/dev/null || true
+
+# 1. Auto-expand PPGW_DATA partition (partition 4) on first boot
+mount -t ext4 "$DATA_DEV" /mnt/data
+if [ ! -f /mnt/data/.expanded ]; then
+  umount /mnt/data
+  DISK_DEV=$(echo "$DATA_DEV" | sed -E 's/([0-9])p[0-9]+$/\1/; s/([a-z])[0-9]+$/\1/')
+  if command -v growpart >/dev/null 2>&1 && [ -b "$DISK_DEV" ]; then
+    growpart "$DISK_DEV" 4 || true
+    e2fsck -fy "$DATA_DEV" || true
+    resize2fs "$DATA_DEV" || true
+  fi
+  mount -t ext4 "$DATA_DEV" /mnt/data
+  date +%s > /mnt/data/.expanded
+fi
+
+# 2. Factory Reset check (/data/.factory-reset written by sb-agent)
+if [ -f /mnt/data/.factory-reset ]; then
+  rm -rf /mnt/data/upper /mnt/data/work /mnt/data/.factory-reset
+fi
+
+# 3. Atomic .upd SquashFS firmware upgrade check
+mount -t ext4 -o ro "$SYS_DEV" /mnt/system
+if [ -f /mnt/data/upgrade/rootfs.squashfs.new ]; then
+  mount -o remount,rw /mnt/system
+  cp -f /mnt/system/rootfs.squashfs /mnt/system/rootfs.squashfs.bak || true
+  mv -f /mnt/data/upgrade/rootfs.squashfs.new /mnt/system/rootfs.squashfs
+  rm -f /mnt/data/upgrade/pending.json /mnt/data/upgrade/upgrade.meta
+  sync
+  mount -o remount,ro /mnt/system
+fi
+
+mkdir -p /mnt/data/upper /mnt/data/work /mnt/data/upgrade
+
+# 4. Mount SquashFS lower + ext4 upper into OverlayFS rootmnt
+mount -t squashfs -o loop,ro /mnt/system/rootfs.squashfs /mnt/lower
+mount -t overlay overlay -o "lowerdir=/mnt/lower,upperdir=/mnt/data/upper,workdir=/mnt/data/work" "${rootmnt}"
+
+mkdir -p "${rootmnt}/data" "${rootmnt}/rom" "${rootmnt}/mnt/system"
+mount --move /mnt/data "${rootmnt}/data"
+mount --move /mnt/lower "${rootmnt}/rom"
+mount --move /mnt/system "${rootmnt}/mnt/system"

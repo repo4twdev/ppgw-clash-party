@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# PPGW x Clash Party Openbox Kiosk Autostart
+
+xset s off || true
+xset -dpms || true
+xset s noblank || true
+
+if command -v unclutter >/dev/null 2>&1; then
+  unclutter -idle 5 -root &
+fi
+
+export PPGW_KIOSK=1
+export PPGW_WEB_PORT=80
+export PPGW_AGENT_SOCK=/run/ppgw-agent.sock
+export PPGW_MIHOMO_SOCK=/tmp/ppgw-mihomo.sock
+
+# Stop headless fallback if X11 Kiosk comes up
+systemctl stop ppgw-clash-headless.service >/dev/null 2>&1 || true
+
+# Respawn Clash Party GUI full-screen if it ever exits
+(
+  while true; do
+    /opt/clash-party/clash-party --no-sandbox
+    sleep 2
+  done
+) &

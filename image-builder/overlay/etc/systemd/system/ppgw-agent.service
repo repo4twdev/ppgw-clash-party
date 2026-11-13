@@ -1,0 +1,20 @@
+[Unit]
+Description=PPGW Privileged System & Network Agent (sb-agent)
+DefaultDependencies=no
+After=local-fs.target systemd-networkd.service
+Wants=systemd-networkd.service
+Before=ppgw-sniffbox.service lightdm.service
+
+[Service]
+Type=simple
+User=root
+Group=ppgw-admin
+UMask=0007
+Environment=PPGW_AGENT_SOCK=/run/ppgw-agent.sock
+ExecStartPre=/usr/local/bin/ppgw-net-bootstrap
+ExecStart=/usr/local/bin/sb-agent --socket /run/ppgw-agent.sock
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

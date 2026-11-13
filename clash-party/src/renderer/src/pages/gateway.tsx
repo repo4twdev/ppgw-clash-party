@@ -1,0 +1,483 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Button,
+  Card,
+  CardBody,
+  Chip,
+  Divider,
+  Input,
+  Select,
+  SelectItem,
+  Switch,
+  Textarea
+} from '@heroui/react'
+import {
+  IoCheckmarkCircleOutline,
+  IoCloudOutline,
+  IoFlashOutline,
+  IoRefreshOutline,
+  IoSaveOutline,
+  IoShieldCheckmarkOutline
+} from 'react-icons/io5'
+import BasePage from '@renderer/components/base/base-page'
+import SettingCard from '@renderer/components/base/base-setting-card'
+import SettingItem from '@renderer/components/base/base-setting-item'
+import { toast } from '@renderer/components/base/toast'
+import { gatewayApplyConfig, gatewayGetConfig, gatewayGetStatus } from '@renderer/utils/ipc'
+import {
+  DEFAULT_GATEWAY_CONFIG,
+  type CfProtocolMode,
+  type CfProxyMode,
+  type IGatewayConfig,
+  type ISystemStatus
+} from '../../../shared/gateway'
+
+const GatewayPage: React.FC = () => {
+  const [savedConfig, setSavedConfig] = useState<IGatewayConfig>(DEFAULT_GATEWAY_CONFIG)
+  const [form, setForm] = useState<IGatewayConfig>(DEFAULT_GATEWAY_CONFIG)
+  const [directDomainsText, setDirectDomainsText] = useState('')
+  const [status, setStatus] = useState<ISystemStatus | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+
+  const loadData = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [cfg, st] = await Promise.all([gatewayGetConfig(), gatewayGetStatus()])
+      setSavedConfig(cfg)
+      setForm(cfg)
+      setDirectDomainsText((cfg.direct_domains || []).join('\n'))
+      setStatus(st)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadData()
+  }, [loadData])
+
+  const requiresColdRestart = useMemo(() => {
+    return (
+      form.fake_cidr.trim() !== savedConfig.fake_cidr.trim() ||
+      form.udp_enable !== savedConfig.udp_enable ||
+      form.udp_max_sessions !== savedConfig.udp_max_sessions ||
+      form.net_rec !== savedConfig.net_rec
+    )
+  }, [form, savedConfig])
+
+  const hasChanges = useMemo(() => {
+    const normalizedDomains = directDomainsText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    return (
+      JSON.stringify({ ...form, direct_domains: normalizedDomains }) !==
+      JSON.stringify({ ...savedConfig, direct_domains: savedConfig.direct_domains || [] })
+    )
+  }, [form, savedConfig, directDomainsText])
+
+  const handleSave = async (): Promise<void> => {
+    setSaving(true)
+    try {
+      const directDomains = directDomainsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !s.startsWith('#'))
+      const payload: IGatewayConfig = {
+        ...form,
+        direct_domains: directDomains
+      }
+      const res = await gatewayApplyConfig(payload)
+      setSavedConfig(payload)
+      setForm(payload)
+      toast.success(
+        res.reload_type === 'cold_restart'
+          ? '网关配置已保存并完成 sniffbox 冷重启生效'
+          : '网关配置已保存并通过 SIGHUP 无感热重载生效'
+      )
+      const st = await gatewayGetStatus()
+      setStatus(st)
+    } catch (err) {
+      toast.detailedError(err instanceof Error ? err.message : String(err), '网关配置保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <BasePage
+      title="透明网关引擎 (Sniffbox × Mihomo)"
+      header={
+        <div className="flex items-center gap-2 app-nodrag">
+          {hasChanges && (
+            <Chip
+              size="sm"
+              variant="flat"
+              color={requiresColdRestart ? 'warning' : 'success'}
+              startContent={<IoFlashOutline className="text-sm" />}
+            >
+              {requiresColdRestart ? '需冷重启 Sniffbox' : 'SIGHUP 无感热重载'}
+            </Chip>
+          )}
+          <Button
+            size="sm"
+            variant="flat"
+            isIconOnly
+            isLoading={loading}
+            onPress={loadData}
+            title="刷新状态"
+          >
+            <IoRefreshOutline className="text-lg" />
+          </Button>
+          <Button
+            size="sm"
+            color="primary"
+            isLoading={saving}
+            isDisabled={!hasChanges}
+            onPress={handleSave}
+            startContent={<IoSaveOutline className="text-base" />}
+          >
+            保存并应用
+          </Button>
+        </div>
+      }
+    >
+      {/* Top Engine Status Banner */}
+      <Card className="m-2 border border-default-200/60">
+        <CardBody className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0">
+              <IoShieldCheckmarkOutline className="text-2xl" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-base">数据面透明劫持状态</span>
+                <Chip
+                  size="sm"
+                  color={status?.services.sniffbox_running ? 'success' : 'warning'}
+                  variant="flat"
+                >
+                  Sniffbox: {status?.services.sniffbox_running ? '运行中 (:53 / TPROXY)' : '待命'}
+                </Chip>
+                <Chip
+                  size="sm"
+                  color={status?.services.mihomo_running ? 'success' : 'default'}
+                  variant="flat"
+                >
+                  Mihomo 沙盒: {status?.services.mihomo_running ? '已连接 (:1080)' : '初始化中'}
+                </Chip>
+              </div>
+              <p className="text-xs text-foreground-500 mt-0.5">
+                出口固定锁定本地 Mihomo 127.0.0.1:1080 (routing-mark 255)，共享控制套接字{' '}
+                <code>/tmp/ppgw-mihomo.sock</code>
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 text-xs text-foreground-500">
+            <IoCheckmarkCircleOutline className="text-success text-base" />
+            <span>FakeIP 网段: {savedConfig.fake_cidr}</span>
+          </div>
+        </CardBody>
+      </Card>
+
+      {/* Topology Mode Selector */}
+      <Card className="m-2">
+        <CardBody className="gap-3">
+          <h3 className="text-sm font-bold text-foreground">一、局域网透明部署拓扑模式</h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setForm({ ...form, topology: 'static_route' })}
+              className={`text-left p-3.5 rounded-xl border transition-all ${
+                form.topology === 'static_route'
+                  ? 'border-primary bg-primary/10 shadow-sm'
+                  : 'border-default-200 hover:border-default-400'
+              }`}
+            >
+              <div className="flex items-center justify-between mb-1">
+                <span className="font-bold text-sm">主路由静态路由 / 纯 FakeIP 模式</span>
+                <Chip size="sm" color="primary" variant="flat">
+                  推荐 · 最高性能
+                </Chip>
+              </div>
+              <p className="text-xs text-foreground-500 leading-relaxed">
+                在主路由添加静态路由将 <code>{form.fake_cidr}</code> 下一跳指向本网关，并将主路由
+                DNS 设为本机 IP。国内直连流量走主路由硬件转发，完全不经过旁路由网卡与 CPU！
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setForm({ ...form, topology: 'standalone' })}
+              className={`text-left p-3.5 rounded-xl border transition-all ${
+                form.topology === 'standalone'
+                  ? 'border-primary bg-primary/10 shadow-sm'
+                  : 'border-default-200 hover:border-default-400'
+              }`}
+            >
+              <div className="flex items-center justify-between mb-1">
+                <span className="font-bold text-sm">独立旁路由模式（CN 域名前置分流）</span>
+                <Chip size="sm" color="secondary" variant="flat">
+                  免改主路由静态路由
+                </Chip>
+              </div>
+              <p className="text-xs text-foreground-500 leading-relaxed">
+                适用于不支持静态路由的家用光猫/路由器：局域网设备直接将默认网关和 DNS
+                指向本机。Sniffbox 前置识别国内域名返回真实国内 IP，国外域名分配 FakeIP。
+              </p>
+            </button>
+          </div>
+
+          {form.topology === 'standalone' && (
+            <>
+              <Divider className="my-1" />
+              <SettingItem title="国内前置解析 DNS (cn_dns)" divider>
+                <Input
+                  size="sm"
+                  className="w-64"
+                  placeholder="223.5.5.5:53"
+                  value={form.cn_dns}
+                  onValueChange={(v) => setForm({ ...form, cn_dns: v })}
+                />
+              </SettingItem>
+              <div className="flex flex-col gap-1.5">
+                <span className="text-sm font-medium">
+                  自定义前置直连域名列表 (每行一个域名，匹配域名及子域名返回真实国内 IP)
+                </span>
+                <Textarea
+                  minRows={3}
+                  maxRows={6}
+                  placeholder={'example.cn\nnas.home.arpa\npt.mycompany.com'}
+                  value={directDomainsText}
+                  onValueChange={setDirectDomainsText}
+                />
+              </div>
+            </>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* TPROXY & L7 Sniffing */}
+      <SettingCard title="二、TPROXY 透明劫持与 L7 协议嗅探阻断">
+        <SettingItem title="FakeIP 映射网段 (fake_cidr，修改将冷重启)" divider>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant={form.fake_cidr === '7.0.0.0/8' ? 'solid' : 'flat'}
+              color={form.fake_cidr === '7.0.0.0/8' ? 'primary' : 'default'}
+              onPress={() => setForm({ ...form, fake_cidr: '7.0.0.0/8' })}
+            >
+              7.0.0.0/8
+            </Button>
+            <Button
+              size="sm"
+              variant={form.fake_cidr === '198.18.0.0/15' ? 'solid' : 'flat'}
+              color={form.fake_cidr === '198.18.0.0/15' ? 'primary' : 'default'}
+              onPress={() => setForm({ ...form, fake_cidr: '198.18.0.0/15' })}
+            >
+              198.18.0.0/15
+            </Button>
+            <Input
+              size="sm"
+              className="w-40"
+              value={form.fake_cidr}
+              onValueChange={(v) => setForm({ ...form, fake_cidr: v })}
+            />
+          </div>
+        </SettingItem>
+
+        <SettingItem title="启用 UDP 透明代理转发 (TPROXY UDP -> SOCKS5 Associate)" divider>
+          <Switch
+            size="sm"
+            isSelected={form.udp_enable}
+            onValueChange={(v) => setForm({ ...form, udp_enable: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="最大并发 UDP 会话数 (udp_max_sessions)" divider>
+          <Input
+            size="sm"
+            type="number"
+            className="w-36"
+            value={String(form.udp_max_sessions)}
+            onValueChange={(v) =>
+              setForm({ ...form, udp_max_sessions: Math.max(256, Number(v) || 4096) })
+            }
+          />
+        </SettingItem>
+
+        <SettingItem title="嗅探阻断 BitTorrent / P2P 协议流量 (防机场节点封禁)" divider>
+          <Switch
+            size="sm"
+            isSelected={form.block_bittorrent}
+            onValueChange={(v) => setForm({ ...form, block_bittorrent: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="阻断 QUIC (UDP 443) 迫使浏览器回退标准 TLS 分流" divider>
+          <Switch
+            size="sm"
+            isSelected={form.block_quic}
+            onValueChange={(v) => setForm({ ...form, block_quic: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="阻断未知非标七层协议流量 (block_unknown)">
+          <Switch
+            size="sm"
+            isSelected={form.block_unknown}
+            onValueChange={(v) => setForm({ ...form, block_unknown: v })}
+          />
+        </SettingItem>
+      </SettingCard>
+
+      {/* DNS Burn & Upstream DNS */}
+      <SettingCard title="三、节点域名预解析 (dns_burn) 与可信基础 DNS">
+        <SettingItem title="启用节点域名多 DNS 并发预解析 (dns_burn，防网关冷启动死锁)" divider>
+          <Switch
+            size="sm"
+            isSelected={form.dns_burn}
+            onValueChange={(v) => setForm({ ...form, dns_burn: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="并发预解析 DNS 列表 (ex_dns，逗号分隔)" divider>
+          <Input
+            size="sm"
+            className="w-80"
+            placeholder="223.5.5.5,119.29.29.29,1.1.1.1,8.8.8.8"
+            value={form.ex_dns}
+            onValueChange={(v) => setForm({ ...form, ex_dns: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="Sniffbox 基础可信上游 DNS (dns_ip : dns_port)">
+          <div className="flex items-center gap-2">
+            <Input
+              size="sm"
+              className="w-44"
+              value={form.dns_ip}
+              onValueChange={(v) => setForm({ ...form, dns_ip: v })}
+            />
+            <Input
+              size="sm"
+              type="number"
+              className="w-24"
+              value={String(form.dns_port)}
+              onValueChange={(v) => setForm({ ...form, dns_port: Number(v) || 53 })}
+            />
+          </div>
+        </SettingItem>
+      </SettingCard>
+
+      {/* LAN ACL & OpenPort :1080 */}
+      <SettingCard title="四、局域网代理白名单与 :1080 主动代理端口">
+        <SettingItem title="透明代理客户端 CIDR 白名单 (proxy_cidr，留空允许全网段)" divider>
+          <Input
+            size="sm"
+            className="w-72"
+            placeholder="例如 192.168.1.0/24, 10.0.0.10"
+            value={form.proxy_cidr}
+            onValueChange={(v) => setForm({ ...form, proxy_cidr: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="向局域网开放 :1080 混合 SOCKS5/HTTP 主动代理端口 (openport)" divider>
+          <Switch
+            size="sm"
+            isSelected={form.openport}
+            onValueChange={(v) => setForm({ ...form, openport: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title=":1080 局域网代理账号密码认证 (格式 user:pass，留空免密)">
+          <Input
+            size="sm"
+            className="w-64"
+            placeholder="user:password"
+            isDisabled={!form.openport}
+            value={form.openport_auth}
+            onValueChange={(v) => setForm({ ...form, openport_auth: v })}
+          />
+        </SettingItem>
+      </SettingCard>
+
+      {/* Traffic Analytics & Cloudflared */}
+      <SettingCard title="五、流量审计统计 (net_rec) 与 Cloudflare Zero Trust 隧道">
+        <SettingItem title="启用域名与客户端流量明细记录 (供流量审计面板展示)" divider>
+          <Switch
+            size="sm"
+            isSelected={form.net_rec}
+            onValueChange={(v) => setForm({ ...form, net_rec: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="最大保留会话审计条数 (max_rec)" divider>
+          <Input
+            size="sm"
+            type="number"
+            className="w-36"
+            value={String(form.max_rec)}
+            onValueChange={(v) => setForm({ ...form, max_rec: Math.max(100, Number(v) || 5000) })}
+          />
+        </SettingItem>
+
+        <SettingItem
+          title={
+            <span className="flex items-center gap-1.5">
+              <IoCloudOutline className="text-primary" />
+              Cloudflared Tunnel Token (留空不启动远程内网穿透)
+            </span>
+          }
+          divider
+        >
+          <Input
+            size="sm"
+            type="password"
+            className="w-80"
+            placeholder="eyJhIjoi..."
+            value={form.cloudflared_token}
+            onValueChange={(v) => setForm({ ...form, cloudflared_token: v })}
+          />
+        </SettingItem>
+
+        <SettingItem title="Cloudflared 隧道出站容灾策略 (cf_proxy)" divider>
+          <Select
+            size="sm"
+            className="w-64"
+            selectedKeys={[form.cf_proxy]}
+            onSelectionChange={(keys) => {
+              const val = Array.from(keys)[0] as CfProxyMode | undefined
+              if (val) setForm({ ...form, cf_proxy: val })
+            }}
+          >
+            <SelectItem key="yes">通过 Mihomo 代理出站 (yes)</SelectItem>
+            <SelectItem key="no">ISP 原生直连出站 (no)</SelectItem>
+            <SelectItem key="both">直连 + 代理双副本高可用容灾 (both)</SelectItem>
+          </Select>
+        </SettingItem>
+
+        <SettingItem title="Cloudflared 传输层协议 (cf_protocol)">
+          <Select
+            size="sm"
+            className="w-48"
+            selectedKeys={[form.cf_protocol]}
+            onSelectionChange={(keys) => {
+              const val = Array.from(keys)[0] as CfProtocolMode | undefined
+              if (val) setForm({ ...form, cf_protocol: val })
+            }}
+          >
+            <SelectItem key="auto">自动探测 (auto)</SelectItem>
+            <SelectItem key="quic">QUIC 高速传输 (quic)</SelectItem>
+            <SelectItem key="http2">HTTP/2 稳定穿透 (http2)</SelectItem>
+          </Select>
+        </SettingItem>
+      </SettingCard>
+    </BasePage>
+  )
+}
+
+export default GatewayPage

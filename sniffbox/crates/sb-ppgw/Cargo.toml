@@ -1,0 +1,31 @@
+# Copyright (c) 2026, https://blog.03k.org. All rights reserved.
+
+[package]
+name          = "sb-ppgw"
+version       = { workspace = true }
+edition       = { workspace = true }
+license       = { workspace = true }
+authors       = { workspace = true }
+repository    = { workspace = true }
+
+[dependencies]
+thiserror  = { workspace = true }
+libc       = { workspace = true }
+httparse   = { workspace = true }
+serde_json = { workspace = true }
+sha2       = { workspace = true }
+hex        = { workspace = true }
+yaml-rust2 = { workspace = true }
+sb-dns     = { workspace = true }
+sb-outbound = { workspace = true }
+wreq       = { workspace = true }
+wreq-util  = { workspace = true }
+regex-lite = { workspace = true }
+time       = { workspace = true }
+btls       = { workspace = true }
+tokio-btls = { workspace = true }
+tokio      = { workspace = true }
+futures-util = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

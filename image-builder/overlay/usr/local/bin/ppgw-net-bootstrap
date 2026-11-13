@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Enable IPv4 forwarding and loose rp_filter required by TPROXY
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.lo.rp_filter=0 >/dev/null 2>&1 || true
+
+# Policy routing table 100 for TPROXY fwmark 0x1 (LAN) & 0x2 (Cloudflared proxied) -> local loopback
+ip rule show | grep -q "fwmark 0x1 lookup 100" || ip rule add fwmark 1 lookup 100 priority 100
+ip rule show | grep -q "fwmark 0x2 lookup 100" || ip rule add fwmark 2 lookup 100 priority 101
+ip route replace local 0.0.0.0/0 dev lo table 100
+
+mkdir -p /etc/ppgw /data/upgrade /var/lib/ppgw
+
+# Load persisted nftables table ip ppgw if already generated
+if [[ -f /etc/ppgw/nftables.conf ]]; then
+  nft -f /etc/ppgw/nftables.conf || true
+fi

@@ -1,0 +1,30 @@
+[package]
+name        = "sb-agent"
+version.workspace    = true
+edition.workspace    = true
+license.workspace    = true
+authors.workspace    = true
+repository.workspace = true
+description = "PPGW x Clash Party privileged gateway & network orchestration daemon"
+
+[[bin]]
+name = "sb-agent"
+path = "src/main.rs"
+
+[dependencies]
+tokio              = { workspace = true, features = ["process"] }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }
+httparse           = { workspace = true }
+sha2               = { workspace = true }
+hex                = { workspace = true }
+ipnet              = { workspace = true }
+libc               = { workspace = true }
+flate2             = "1"
+tar                = "0.4"
+sb-ppgw            = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

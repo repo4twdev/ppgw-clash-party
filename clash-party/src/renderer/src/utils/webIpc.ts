@@ -1,0 +1,210 @@
+import type { IWebAuthStatus } from '../../../shared/gateway'
+
+type IpcListener = (event: Electron.IpcRendererEvent, ...args: unknown[]) => void
+
+export const isBrowserMode = typeof window !== 'undefined' && !window.electron
+
+const listenerMap = new Map<string, Set<IpcListener>>()
+let ws: WebSocket | null = null
+let wsConnected = false
+let reqSeq = 0
+const pendingCalls = new Map<
+  number,
+  { resolve: (val: unknown) => void; reject: (err: unknown) => void; timer: number }
+>()
+const sendQueue: string[] = []
+let reconnectTimer: number | undefined
+
+function dispatchServerEvent(channel: string, args: unknown[]): void {
+  const listeners = listenerMap.get(channel)
+  if (!listeners || listeners.size === 0) return
+  const fakeEvent = {} as Electron.IpcRendererEvent
+  for (const fn of Array.from(listeners)) {
+    try {
+      fn(fakeEvent, ...args)
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function connectWebIpcSocket(): void {
+  if (!isBrowserMode) return
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return
+  }
+
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const url = `${proto}//${window.location.host}/ws/ipc`
+  const socket = new WebSocket(url)
+  ws = socket
+
+  socket.onopen = () => {
+    wsConnected = true
+    if (reconnectTimer !== undefined) {
+      window.clearTimeout(reconnectTimer)
+      reconnectTimer = undefined
+    }
+    while (sendQueue.length > 0 && socket.readyState === WebSocket.OPEN) {
+      const payload = sendQueue.shift()
+      if (payload) socket.send(payload)
+    }
+  }
+
+  socket.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number
+        type?: string
+        channel?: string
+        args?: unknown[]
+        result?: unknown
+      }
+      if (msg.type === 'event' && msg.channel) {
+        dispatchServerEvent(msg.channel, Array.isArray(msg.args) ? msg.args : [])
+        return
+      }
+      if (msg.type === 'result' && typeof msg.id === 'number') {
+        const pending = pendingCalls.get(msg.id)
+        if (pending) {
+          pendingCalls.delete(msg.id)
+          window.clearTimeout(pending.timer)
+          pending.resolve(msg.result)
+        }
+      }
+    } catch {
+      // ignore malformed messages
+    }
+  }
+
+  socket.onclose = (ev) => {
+    wsConnected = false
+    if (ws === socket) {
+      ws = null
+    }
+    // 1008 / HTTP 401 upgrade rejection -> trigger auth recheck
+    if (ev.code === 1008) {
+      window.dispatchEvent(new CustomEvent('ppgw-web-unauthenticated'))
+      return
+    }
+    if (reconnectTimer === undefined) {
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = undefined
+        connectWebIpcSocket()
+      }, 1500)
+    }
+  }
+
+  socket.onerror = () => {
+    // onclose will handle reconnect
+  }
+}
+
+function invokeOverWebSocket(channel: string, args: unknown[]): Promise<unknown> {
+  // Fast local no-ops in browser mode for desktop window-only calls
+  if (
+    channel === 'setTitleBarOverlay' ||
+    channel === 'setNativeTheme' ||
+    channel === 'updateTrayIconImmediate' ||
+    channel === 'setAlwaysOnTop' ||
+    channel === 'showMainWindow' ||
+    channel === 'closeMainWindow' ||
+    channel === 'triggerMainWindow' ||
+    channel === 'openDevTools'
+  ) {
+    return Promise.resolve(undefined)
+  }
+  if (channel === 'isAlwaysOnTop') {
+    return Promise.resolve(false)
+  }
+  if (channel === 'platform') {
+    return Promise.resolve('linux')
+  }
+  if (channel === 'getKioskInternalToken') {
+    return Promise.resolve('')
+  }
+
+  connectWebIpcSocket()
+
+  return new Promise((resolve, reject) => {
+    const id = ++reqSeq
+    const timer = window.setTimeout(() => {
+      pendingCalls.delete(id)
+      reject(new Error(`Web IPC timeout (${channel})`))
+    }, 45000)
+
+    pendingCalls.set(id, { resolve, reject, timer })
+    const serialized = JSON.stringify({ id, type: 'invoke', channel, args })
+
+    if (ws && wsConnected && ws.readyState === WebSocket.OPEN) {
+      ws.send(serialized)
+    } else {
+      sendQueue.push(serialized)
+    }
+  })
+}
+
+export function installWebIpcShim(): void {
+  if (!isBrowserMode) return
+
+  const shimElectron = {
+    ipcRenderer: {
+      invoke: (channel: string, ...args: unknown[]): Promise<unknown> =>
+        invokeOverWebSocket(channel, args),
+      send: (_channel: string, ..._args: unknown[]): void => {
+        // send channels (tray/floatingWindow/rendererFirstContentReady) are no-ops in browser
+      },
+      on: (channel: string, listener: IpcListener): (() => void) => {
+        let set = listenerMap.get(channel)
+        if (!set) {
+          set = new Set()
+          listenerMap.set(channel, set)
+        }
+        set.add(listener)
+        return () => {
+          set?.delete(listener)
+          if (set && set.size === 0) {
+            listenerMap.delete(channel)
+          }
+        }
+      },
+      removeListener: (channel: string, listener: IpcListener): void => {
+        listenerMap.get(channel)?.delete(listener)
+      },
+      removeAllListeners: (channel: string): void => {
+        listenerMap.delete(channel)
+      }
+    },
+    process: {
+      platform: 'linux' as NodeJS.Platform
+    }
+  }
+
+  const shimApi = {
+    webUtils: {
+      getPathForFile: (file: File) => file.name
+    }
+  }
+
+  Object.defineProperty(window, 'electron', {
+    value: shimElectron,
+    configurable: true,
+    writable: false
+  })
+  Object.defineProperty(window, 'api', {
+    value: shimApi,
+    configurable: true,
+    writable: false
+  })
+}
+
+export async function fetchWebAuthStatus(): Promise<IWebAuthStatus> {
+  const res = await fetch('/api/auth/status', { credentials: 'same-origin' })
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`)
+  }
+  return (await res.json()) as IWebAuthStatus
+}
+
+// Install immediately on module import so any subsequent ipc.ts imports have window.electron ready
+installWebIpcShim()

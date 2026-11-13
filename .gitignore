@@ -1,0 +1,22 @@
+# Rust build artifacts
+sniffbox/target/
+
+# Clash Party build & downloaded resources (fetched via scripts/prepare.mjs in CI)
+clash-party/node_modules/
+clash-party/extra/
+clash-party/out/
+clash-party/dist/
+
+# Appliance image builder work & output directories
+image-builder/work/
+image-builder/dist/
+*.img
+*.img.gz
+*.qcow2
+*.vmdk
+*.upd
+*.squashfs
+
+# OS & editor files
+.DS_Store
+*.log

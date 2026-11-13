@@ -1,0 +1,378 @@
+import crypto from 'crypto'
+import http from 'http'
+import path from 'path'
+import { fileURLToPath } from 'url'
+import { existsSync } from 'fs'
+import express, { type NextFunction, type Request, type Response } from 'express'
+import { WebSocketServer, type WebSocket } from 'ws'
+import {
+  agentExportBackup,
+  agentGetGatewayConfig,
+  agentImportBackup,
+  agentStageUpgrade
+} from '../gateway/agentClient'
+import {
+  buildSessionSetCookie,
+  createSession,
+  getWebAuthStatus,
+  isIpAllowedByAdminCidr,
+  isPasswordInitialized,
+  isValidSession,
+  normalizeClientIp,
+  parseSessionCookie,
+  revokeSession,
+  SESSION_COOKIE_NAME,
+  updateWebPassword,
+  verifyPassword
+} from '../gateway/auth'
+import { subscribeWebEvents } from './eventBus'
+import { handlePtyConnection } from './ptyServer'
+import { proxySbWebHttp, proxySbWebUpgrade } from './sbWebProxy'
+
+export type WebIpcInvoker = (channel: string, args: unknown[]) => Promise<unknown>
+
+export const KIOSK_INTERNAL_TOKEN = crypto.randomBytes(24).toString('hex')
+
+let cachedAdminCidr = ''
+let cachedAdminCidrAt = 0
+
+export function invalidateWebAclCache(): void {
+  cachedAdminCidrAt = 0
+}
+
+async function getAdminCidrCached(): Promise<string> {
+  const now = Date.now()
+  if (now - cachedAdminCidrAt < 2000) {
+    return cachedAdminCidr
+  }
+  try {
+    const cfg = await agentGetGatewayConfig()
+    cachedAdminCidr = cfg.admin_cidr || ''
+    cachedAdminCidrAt = now
+  } catch {
+    // retain previous cached ACL if transient error
+  }
+  return cachedAdminCidr
+}
+
+function isRequestAuthenticated(
+  cookieHeader: string | undefined,
+  kioskHeader?: string | undefined
+): boolean {
+  if (kioskHeader && kioskHeader === KIOSK_INTERNAL_TOKEN) {
+    return true
+  }
+  const token = parseSessionCookie(cookieHeader)
+  return isValidSession(token)
+}
+
+function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length
+      if (total > maxBytes) {
+        reject(new Error(`Payload exceeds limit (${maxBytes} bytes)`))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', reject)
+  })
+}
+
+export interface StartWebServerOptions {
+  port?: number
+  host?: string
+  rendererDir?: string
+  invokeIpc: WebIpcInvoker
+}
+
+let activeServer: http.Server | null = null
+
+export async function startWebServer(options: StartWebServerOptions): Promise<http.Server> {
+  if (activeServer) return activeServer
+
+  const port = options.port ?? Number(process.env.PPGW_WEB_PORT || 80)
+  const host = options.host ?? (process.env.PPGW_WEB_HOST || '0.0.0.0')
+  const moduleDir =
+    typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url))
+  const rendererDir =
+    options.rendererDir ||
+    process.env.PPGW_RENDERER_DIST ||
+    path.join(moduleDir, '../renderer')
+
+  const app = express()
+  app.disable('x-powered-by')
+
+  // 1. admin_cidr ACL guard across all HTTP routes
+  app.use(async (req: Request, res: Response, next: NextFunction) => {
+    const adminCidr = await getAdminCidrCached()
+    const clientIp = normalizeClientIp(req.socket.remoteAddress)
+    if (!isIpAllowedByAdminCidr(clientIp, adminCidr)) {
+      res.status(403).json({
+        ok: false,
+        error: `Access denied for ${clientIp} by admin_cidr policy (${adminCidr})`
+      })
+      return
+    }
+    next()
+  })
+
+  // 2. Auth endpoints (JSON body)
+  app.get('/api/auth/status', async (req: Request, res: Response) => {
+    try {
+      const status = await getWebAuthStatus(req.headers.cookie, req.socket.remoteAddress)
+      res.json(status)
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post('/api/auth/setup-password', express.json(), async (req: Request, res: Response) => {
+    try {
+      const cfg = await agentGetGatewayConfig()
+      if (isPasswordInitialized(cfg)) {
+        res.status(403).json({ ok: false, error: 'Web password is already initialized' })
+        return
+      }
+      const password = String(req.body?.password || '')
+      await updateWebPassword('', password, true)
+      invalidateWebAclCache()
+      const sessionToken = createSession()
+      res.setHeader('Set-Cookie', buildSessionSetCookie(sessionToken))
+      res.json({ ok: true })
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post('/api/auth/login', express.json(), async (req: Request, res: Response) => {
+    try {
+      const cfg = await agentGetGatewayConfig()
+      if (!isPasswordInitialized(cfg)) {
+        res.status(400).json({ ok: false, error: 'Password not initialized yet' })
+        return
+      }
+      const password = String(req.body?.password || '')
+      if (!verifyPassword(password, cfg.clash_web_password_hash)) {
+        res.status(401).json({ ok: false, error: 'Invalid password' })
+        return
+      }
+      const sessionToken = createSession()
+      res.setHeader('Set-Cookie', buildSessionSetCookie(sessionToken))
+      res.json({ ok: true })
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const token = parseSessionCookie(req.headers.cookie)
+    revokeSession(token)
+    res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0`)
+    res.json({ ok: true })
+  })
+
+  // Auth middleware for privileged HTTP endpoints & /sb-web reverse proxy
+  const requireAuth = (req: Request, res: Response, next: NextFunction): void => {
+    const kioskHdr =
+      typeof req.headers['x-ppgw-kiosk-token'] === 'string'
+        ? req.headers['x-ppgw-kiosk-token']
+        : typeof req.query.kioskToken === 'string'
+          ? req.query.kioskToken
+          : undefined
+    if (!isRequestAuthenticated(req.headers.cookie, kioskHdr)) {
+      res.status(401).json({ ok: false, error: 'Authentication required' })
+      return
+    }
+    next()
+  }
+
+  // 3. Appliance binary backup & .upd firmware endpoints
+  app.get('/api/appliance/backup.tar.gz', requireAuth, async (_req: Request, res: Response) => {
+    try {
+      const archive = await agentExportBackup()
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      res.setHeader('Content-Type', 'application/gzip')
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="ppgw-clash-backup-${stamp}.tar.gz"`
+      )
+      res.send(archive)
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post('/api/appliance/backup', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const body = await readRawBody(req, 128 * 1024 * 1024)
+      const result = await agentImportBackup(body)
+      invalidateWebAclCache()
+      res.json(result)
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  app.post('/api/appliance/upgrade', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const body = await readRawBody(req, 512 * 1024 * 1024)
+      const result = await agentStageUpgrade(body)
+      res.json(result)
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  })
+
+  // 4. Reverse proxy /sb-web -> loopback 127.0.0.1:17880
+  app.use('/sb-web', requireAuth, (req: Request, res: Response) => {
+    proxySbWebHttp(req, res)
+  })
+
+  // 5. Built React renderer static assets + SPA fallback
+  if (existsSync(rendererDir)) {
+    app.use(express.static(rendererDir))
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path.startsWith('/ws/')) {
+        next()
+        return
+      }
+      const indexHtml = path.join(rendererDir, 'index.html')
+      if (existsSync(indexHtml)) {
+        res.sendFile(indexHtml)
+      } else {
+        next()
+      }
+    })
+  }
+
+  const server = http.createServer(app)
+  const wssIpc = new WebSocketServer({ noServer: true })
+  const wssPty = new WebSocketServer({ noServer: true })
+
+  wssIpc.on('connection', (ws: WebSocket) => {
+    const unsubscribe = subscribeWebEvents((channel, args) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'event', channel, args }))
+      }
+    })
+
+    ws.on('message', async (raw) => {
+      let parsed: { id?: string | number; type?: string; channel?: string; args?: unknown[] }
+      try {
+        parsed = JSON.parse(String(raw))
+      } catch {
+        return
+      }
+
+      if (parsed.type === 'ping') {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', id: parsed.id }))
+        }
+        return
+      }
+
+      if (parsed.type !== 'invoke' || !parsed.channel) return
+
+      const args = Array.isArray(parsed.args) ? parsed.args : []
+      let result: unknown
+      try {
+        result = await options.invokeIpc(parsed.channel, args)
+        if (
+          parsed.channel === 'gatewayApplyConfig' ||
+          parsed.channel === 'applianceSetWebPassword'
+        ) {
+          invalidateWebAclCache()
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        result = { invokeError: message }
+      }
+
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ id: parsed.id, type: 'result', result }))
+      }
+    })
+
+    ws.on('close', () => {
+      unsubscribe()
+    })
+  })
+
+  wssPty.on('connection', (ws: WebSocket) => {
+    handlePtyConnection(ws)
+  })
+
+  server.on('upgrade', async (req, socket, head) => {
+    try {
+      const adminCidr = await getAdminCidrCached()
+      const clientIp = normalizeClientIp(req.socket.remoteAddress)
+      if (!isIpAllowedByAdminCidr(clientIp, adminCidr)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+
+      const u = new URL(req.url || '/', 'http://localhost')
+      const kioskParam = u.searchParams.get('kioskToken') || undefined
+      if (!isRequestAuthenticated(req.headers.cookie, kioskParam)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+
+      if (u.pathname === '/ws/ipc') {
+        wssIpc.handleUpgrade(req, socket, head, (ws) => {
+          wssIpc.emit('connection', ws, req)
+        })
+        return
+      }
+
+      if (u.pathname === '/ws/pty') {
+        wssPty.handleUpgrade(req, socket, head, (ws) => {
+          wssPty.emit('connection', ws, req)
+        })
+        return
+      }
+
+      if (u.pathname.startsWith('/sb-web')) {
+        proxySbWebUpgrade(req, socket, head)
+        return
+      }
+
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+    } catch {
+      socket.destroy()
+    }
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error): void => {
+      server.off('listening', onListening)
+      reject(err)
+    }
+    const onListening = (): void => {
+      server.off('error', onError)
+      resolve()
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(port, host)
+  })
+
+  activeServer = server
+  return server
+}
+
+export async function stopWebServer(): Promise<void> {
+  if (!activeServer) return
+  const srv = activeServer
+  activeServer = null
+  await new Promise<void>((resolve) => srv.close(() => resolve()))
+}

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOCK="${PPGW_AGENT_SOCK:-/run/ppgw-agent.sock}"
+
+if [[ -S "$SOCK" ]] && command -v curl >/dev/null 2>&1; then
+  curl -fsS --unix-socket "$SOCK" -X POST http://localhost/v1/network/reset-dhcp >/dev/null
+else
+  /usr/local/bin/sb-agent --reset-dhcp-once
+fi
+
+if [[ -n "${DISPLAY:-}" ]] && command -v xmessage >/dev/null 2>&1; then
+  xmessage -center -timeout 5 "PPGW 急救成功：已重置回单网口 DHCP 自动获取 IP！" &
+fi
