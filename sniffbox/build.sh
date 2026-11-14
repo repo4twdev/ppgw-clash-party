@@ -2,7 +2,21 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-TARGET="${TARGET:-x86_64-unknown-linux-musl}"
+ARCH="${ARCH:-amd64}"
+case "$ARCH" in
+  amd64|x86_64|x64)
+    DEFAULT_TARGET="x86_64-unknown-linux-musl"
+    ;;
+  arm64|aarch64)
+    DEFAULT_TARGET="aarch64-unknown-linux-musl"
+    ;;
+  *)
+    echo "error: unsupported ARCH '$ARCH' (supported: amd64, arm64)" >&2
+    exit 1
+    ;;
+esac
+
+TARGET="${TARGET:-$DEFAULT_TARGET}"
 PROFILE="${PROFILE:-release}"
 
 echo ">>> cargo update"

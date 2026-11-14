@@ -8,7 +8,8 @@ set -euo pipefail
 
 SQUASHFS_PATH="${1:-dist/rootfs.squashfs}"
 VERSION="${2:-0.1.0}"
-OUT_UPD="${3:-dist/ppgw-clash-party-${VERSION}-amd64.upd}"
+ARCH="${ARCH:-amd64}"
+OUT_UPD="${3:-dist/ppgw-clash-party-${VERSION}-${ARCH}.upd}"
 
 if [[ ! -f "${SQUASHFS_PATH}" ]]; then
   echo "error: SquashFS image not found at ${SQUASHFS_PATH}" >&2

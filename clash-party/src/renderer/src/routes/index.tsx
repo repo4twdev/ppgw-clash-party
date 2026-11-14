@@ -1,6 +1,7 @@
 import { Navigate } from 'react-router-dom'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { getSiderCardRoute } from '@renderer/utils/sider'
+import { isDockerRuntime } from '@renderer/utils/webIpc'
 import {
   Appliance,
   Connections,
@@ -25,26 +26,46 @@ import {
 
 export { useDeferredRoutePreload } from './route-pages'
 
+const DockerHiddenRoute: React.FC<{ children: React.ReactElement }> = ({ children }) => {
+  if (isDockerRuntime()) {
+    return <Navigate to="/proxies" replace />
+  }
+  return children
+}
+
 const HomeRedirect: React.FC = () => {
   const { appConfig } = useAppConfig()
 
   if (!appConfig) return null
-  const dest = appConfig.rememberSelectedSiderCard ? appConfig.lastSelectedSiderCard : 'gateway'
+  const defaultCard = isDockerRuntime() ? 'proxy' : 'gateway'
+  const dest = appConfig.rememberSelectedSiderCard ? appConfig.lastSelectedSiderCard : defaultCard
   return <Navigate to={getSiderCardRoute(dest)} replace />
 }
 
 const routes = [
   {
     path: '/gateway',
-    element: <Gateway />
+    element: (
+      <DockerHiddenRoute>
+        <Gateway />
+      </DockerHiddenRoute>
+    )
   },
   {
     path: '/sysnet',
-    element: <Sysnet />
+    element: (
+      <DockerHiddenRoute>
+        <Sysnet />
+      </DockerHiddenRoute>
+    )
   },
   {
     path: '/sbweb',
-    element: <SbWeb />
+    element: (
+      <DockerHiddenRoute>
+        <SbWeb />
+      </DockerHiddenRoute>
+    )
   },
   {
     path: '/appliance',

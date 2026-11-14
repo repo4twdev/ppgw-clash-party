@@ -1,0 +1,366 @@
+import { execFileSync } from 'child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import os from 'os'
+import path from 'path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { parse } from '../utils/yaml'
+
+const state = vi.hoisted(() => ({
+  dataDir: ''
+}))
+
+const mocks = vi.hoisted(() => ({
+  getAppConfig: vi.fn(),
+  getProfileConfig: vi.fn(),
+  getProfileItem: vi.fn(),
+  getProfile: vi.fn(),
+  getControledMihomoConfig: vi.fn(),
+  getOverrideConfig: vi.fn(),
+  getOverrideItem: vi.fn(),
+  getOverride: vi.fn(),
+  getPluginConfig: vi.fn(),
+  compileLocalRuntime: vi.fn(),
+  applyGatewayDnsBurn: vi.fn(),
+  initBasic: vi.fn(),
+  hasCoreProcess: vi.fn(),
+  restartCore: vi.fn(),
+  stopCore: vi.fn(),
+  closeTrafficUsageDatabase: vi.fn()
+}))
+
+vi.mock('electron', () => ({
+  app: {
+    isPackaged: true,
+    getPath: (name: string): string => {
+      if (name === 'home') return state.dataDir
+      if (name === 'temp') return os.tmpdir()
+      if (name === 'exe') return process.execPath
+      return state.dataDir
+    },
+    getAppPath: (): string => state.dataDir,
+    setName: vi.fn(),
+    setPath: vi.fn()
+  }
+}))
+
+vi.mock('@electron-toolkit/utils', () => ({
+  is: { dev: false }
+}))
+
+vi.mock('../config', () => ({
+  getAppConfig: mocks.getAppConfig,
+  getProfileConfig: mocks.getProfileConfig,
+  getProfileItem: mocks.getProfileItem,
+  getProfile: mocks.getProfile,
+  getControledMihomoConfig: mocks.getControledMihomoConfig,
+  getOverrideConfig: mocks.getOverrideConfig,
+  getOverrideItem: mocks.getOverrideItem,
+  getOverride: mocks.getOverride
+}))
+
+vi.mock('../config/plugin', () => ({
+  getPluginConfig: mocks.getPluginConfig
+}))
+
+vi.mock('../local/service', () => ({
+  compileLocalRuntime: mocks.compileLocalRuntime
+}))
+
+vi.mock('./dnsBurn', () => ({
+  applyGatewayDnsBurn: mocks.applyGatewayDnsBurn
+}))
+
+vi.mock('../utils/init', () => ({
+  initBasic: mocks.initBasic
+}))
+
+vi.mock('../core/manager', () => ({
+  hasCoreProcess: mocks.hasCoreProcess,
+  restartCore: mocks.restartCore,
+  stopCore: mocks.stopCore
+}))
+
+vi.mock('../traffic/database', () => ({
+  closeTrafficUsageDatabase: mocks.closeTrafficUsageDatabase
+}))
+
+const SAVED_ENV_KEYS = [
+  'PPGW_DOCKER',
+  'PPGW_WEB_PORT',
+  'PPGW_DISABLE_AUTH',
+  'PPGW_WEB_PASSWORD',
+  'PPGW_DATA_DIR',
+  'PPGW_FALLBACK_DIR',
+  'PPGW_ALLOW_DNS_53',
+  'PPGW_AGENT_SOCK'
+] as const
+
+describe('Docker Proxy Edition backend behavior', () => {
+  const originalEnv: Record<string, string | undefined> = {}
+  let tempRoot = ''
+
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+
+    for (const key of SAVED_ENV_KEYS) {
+      originalEnv[key] = process.env[key]
+      delete process.env[key]
+    }
+
+    tempRoot = mkdtempSync(path.join(os.tmpdir(), 'ppgw-docker-test-'))
+    state.dataDir = path.join(tempRoot, 'data')
+    mkdirSync(state.dataDir, { recursive: true })
+    process.env.PPGW_DATA_DIR = state.dataDir
+
+    mocks.getAppConfig.mockResolvedValue({
+      controlDns: true,
+      disableDnsOverrideGuard: true,
+      controlSniff: false
+    })
+    mocks.getProfileConfig.mockResolvedValue({ current: 'p1', items: [] })
+    mocks.getProfileItem.mockResolvedValue({ id: 'p1', type: 'remote' })
+    mocks.getOverrideConfig.mockResolvedValue({ items: [] })
+    mocks.getPluginConfig.mockResolvedValue({ items: [] })
+    mocks.getControledMihomoConfig.mockResolvedValue({
+      'mixed-port': 7890,
+      'allow-lan': true,
+      'bind-address': '*',
+      dns: {
+        enable: true,
+        listen: '0.0.0.0:53'
+      }
+    })
+    mocks.getProfile.mockResolvedValue({
+      proxies: [],
+      'proxy-groups': [],
+      rules: ['MATCH,DIRECT']
+    })
+    mocks.initBasic.mockResolvedValue(undefined)
+    mocks.hasCoreProcess.mockReturnValue(false)
+    mocks.restartCore.mockResolvedValue(undefined)
+    mocks.stopCore.mockResolvedValue(undefined)
+    mocks.closeTrafficUsageDatabase.mockResolvedValue(undefined)
+    mocks.applyGatewayDnsBurn.mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    for (const key of SAVED_ENV_KEYS) {
+      const prev = originalEnv[key]
+      if (prev === undefined) {
+        delete process.env[key]
+      } else {
+        process.env[key] = prev
+      }
+    }
+    if (tempRoot) {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  describe('Docker Auth & Port Helpers (auth.ts)', () => {
+    it('resolves default web port based on PPGW_DOCKER and PPGW_WEB_PORT', async () => {
+      const { getDefaultWebPort } = await import('./auth')
+      expect(getDefaultWebPort()).toBe(80)
+
+      process.env.PPGW_DOCKER = '1'
+      expect(getDefaultWebPort()).toBe(8080)
+
+      process.env.PPGW_WEB_PORT = '9090'
+      expect(getDefaultWebPort()).toBe(9090)
+
+      process.env.PPGW_WEB_PORT = 'invalid'
+      expect(getDefaultWebPort()).toBe(8080)
+    })
+
+    it('detects PPGW_DISABLE_AUTH correctly', async () => {
+      const { isWebAuthDisabled } = await import('./auth')
+      expect(isWebAuthDisabled()).toBe(false)
+
+      process.env.PPGW_DISABLE_AUTH = '0'
+      expect(isWebAuthDisabled()).toBe(false)
+
+      process.env.PPGW_DISABLE_AUTH = '1'
+      expect(isWebAuthDisabled()).toBe(true)
+
+      process.env.PPGW_DISABLE_AUTH = 'TRUE'
+      expect(isWebAuthDisabled()).toBe(true)
+    })
+
+    it('seeds initial password once from PPGW_WEB_PASSWORD and reports auth status', async () => {
+      process.env.PPGW_DOCKER = '1'
+      process.env.PPGW_WEB_PASSWORD = 'secret-pass-1'
+
+      const {
+        ensureInitialWebPasswordFromEnv,
+        getWebAuthStatus,
+        verifyPassword
+      } = await import('./auth')
+      const { agentGetGatewayConfig } = await import('./agentClient')
+
+      await ensureInitialWebPasswordFromEnv()
+
+      const authFile = path.join(state.dataDir, 'auth', 'gateway.json')
+      expect(existsSync(authFile)).toBe(true)
+      const savedCfg = await agentGetGatewayConfig()
+      expect(verifyPassword('secret-pass-1', savedCfg.clash_web_password_hash)).toBe(true)
+
+      // Must not overwrite an already-initialized password
+      process.env.PPGW_WEB_PASSWORD = 'different-pass-2'
+      await ensureInitialWebPasswordFromEnv()
+      const unchangedCfg = await agentGetGatewayConfig()
+      expect(unchangedCfg.clash_web_password_hash).toBe(savedCfg.clash_web_password_hash)
+
+      const lockedStatus = await getWebAuthStatus(undefined, '192.168.1.50')
+      expect(lockedStatus).toMatchObject({
+        initialized: true,
+        authenticated: false,
+        dockerMode: true,
+        authDisabled: false,
+        webPort: 8080
+      })
+
+      process.env.PPGW_DISABLE_AUTH = '1'
+      const bypassStatus = await getWebAuthStatus(undefined, '192.168.1.50')
+      expect(bypassStatus).toMatchObject({
+        initialized: true,
+        authenticated: true,
+        dockerMode: true,
+        authDisabled: true,
+        webPort: 8080
+      })
+    })
+  })
+
+  describe('Docker Mihomo Profile Generation (factory.ts)', () => {
+    it('omits loopback 1080 listener, routing-mark, gateway DNS burn, and :53 listener in Docker mode', async () => {
+      process.env.PPGW_DOCKER = '1'
+      const outPath = path.join(tempRoot, 'docker-config.yaml')
+      const { generateProfile } = await import('../core/factory')
+
+      await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+      const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+      expect(parsed['mixed-port']).toBe(7890)
+      expect(parsed['allow-lan']).toBe(true)
+      expect(parsed['redir-port']).toBe(0)
+      expect(parsed['tproxy-port']).toBe(0)
+      expect(parsed.tun?.enable).toBe(false)
+      expect(parsed['routing-mark']).toBeUndefined()
+      expect(parsed.listeners).toBeUndefined()
+      expect(parsed.dns?.listen).toBeUndefined()
+      expect(mocks.applyGatewayDnsBurn).not.toHaveBeenCalled()
+    })
+
+    it('preserves :53 listener in Docker mode only when PPGW_ALLOW_DNS_53=1', async () => {
+      process.env.PPGW_DOCKER = '1'
+      process.env.PPGW_ALLOW_DNS_53 = '1'
+      const outPath = path.join(tempRoot, 'docker-dns53.yaml')
+      const { generateProfile } = await import('../core/factory')
+
+      await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+      const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+      expect(parsed.dns?.listen).toBe('0.0.0.0:53')
+      expect(mocks.applyGatewayDnsBurn).not.toHaveBeenCalled()
+    })
+
+    it('keeps gateway 127.0.0.1:1080 listener, routing-mark=255, and DNS burn when not Docker', async () => {
+      const outPath = path.join(tempRoot, 'appliance-config.yaml')
+      const { generateProfile } = await import('../core/factory')
+
+      await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+      const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+      expect(parsed['routing-mark']).toBe(255)
+      expect(parsed.dns?.listen).toBeUndefined()
+      expect(parsed.listeners).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'ppgw-loopback-socks',
+            type: 'socks',
+            port: 1080,
+            listen: '127.0.0.1'
+          })
+        ])
+      )
+      expect(mocks.applyGatewayDnsBurn).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('Docker Backup Export/Import & Factory Reset (agentClient.ts)', () => {
+    it('exports data + auth config while skipping transient dirs, imports cleanly, and resets factory defaults', async () => {
+      process.env.PPGW_DOCKER = '1'
+      process.env.PPGW_WEB_PASSWORD = 'seed-password'
+
+      writeFileSync(path.join(state.dataDir, 'config.yaml'), 'mode: docker\n', 'utf-8')
+      mkdirSync(path.join(state.dataDir, 'profiles'), { recursive: true })
+      writeFileSync(path.join(state.dataDir, 'profiles', 'sub.yaml'), 'proxies: []\n', 'utf-8')
+      mkdirSync(path.join(state.dataDir, 'work'), { recursive: true })
+      writeFileSync(path.join(state.dataDir, 'work', 'config.yaml'), 'transient: true\n', 'utf-8')
+      mkdirSync(path.join(state.dataDir, 'cache'), { recursive: true })
+      writeFileSync(path.join(state.dataDir, 'cache', 'blob'), 'ignored', 'utf-8')
+
+      const { ensureInitialWebPasswordFromEnv, verifyPassword } = await import('./auth')
+      await ensureInitialWebPasswordFromEnv()
+
+      const {
+        agentExportBackup,
+        agentFactoryReset,
+        agentGetGatewayConfig,
+        agentImportBackup
+      } = await import('./agentClient')
+
+      const backupBuf = await agentExportBackup()
+      expect(backupBuf.length).toBeGreaterThan(0)
+
+      // Wipe data dir & verify restore brings files and auth back without transient dirs
+      rmSync(state.dataDir, { recursive: true, force: true })
+      mkdirSync(state.dataDir, { recursive: true })
+
+      const importRes = await agentImportBackup(backupBuf)
+      expect(importRes.ok).toBe(true)
+      expect(readFileSync(path.join(state.dataDir, 'config.yaml'), 'utf-8')).toBe('mode: docker\n')
+      expect(readFileSync(path.join(state.dataDir, 'profiles', 'sub.yaml'), 'utf-8')).toBe(
+        'proxies: []\n'
+      )
+      expect(existsSync(path.join(state.dataDir, 'work', 'config.yaml'))).toBe(false)
+      expect(existsSync(path.join(state.dataDir, 'cache', 'blob'))).toBe(false)
+
+      const restoredCfg = await agentGetGatewayConfig()
+      expect(verifyPassword('seed-password', restoredCfg.clash_web_password_hash)).toBe(true)
+
+      // Factory reset removes user files & re-seeds PPGW_WEB_PASSWORD
+      process.env.PPGW_WEB_PASSWORD = 'reset-new-password'
+      const resetRes = await agentFactoryReset()
+      expect(resetRes.ok).toBe(true)
+      expect(existsSync(path.join(state.dataDir, 'config.yaml'))).toBe(false)
+      expect(existsSync(path.join(state.dataDir, 'profiles', 'sub.yaml'))).toBe(false)
+      expect(mocks.initBasic).toHaveBeenCalledWith(true)
+      const reseededCfg = await agentGetGatewayConfig()
+      expect(verifyPassword('reset-new-password', reseededCfg.clash_web_password_hash)).toBe(true)
+    })
+
+    it('rejects backup archives containing path traversal entries', async () => {
+      process.env.PPGW_DOCKER = '1'
+      const evilSrc = path.join(tempRoot, 'evil-src')
+      mkdirSync(evilSrc, { recursive: true })
+      writeFileSync(path.join(evilSrc, 'pwned.txt'), 'nope', 'utf-8')
+      const evilTar = path.join(tempRoot, 'traversal.tar.gz')
+      execFileSync('tar', [
+        '-czf',
+        evilTar,
+        '--transform',
+        's,^,../,',
+        '-C',
+        evilSrc,
+        'pwned.txt'
+      ])
+      const evilBuf = readFileSync(evilTar)
+
+      const { agentImportBackup } = await import('./agentClient')
+      await expect(agentImportBackup(evilBuf)).rejects.toThrow(/Unsafe path/)
+    })
+  })
+})
+

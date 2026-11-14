@@ -18,7 +18,7 @@ class HeadlessApp extends EventEmitter {
   private exiting = false
 
   commandLine = {
-    appendSwitch: (_sw: string, _val?: string): void => {},
+    appendSwitch: (_sw: string, _val?: string): void => { },
     hasSwitch: (_sw: string): boolean => false,
     getSwitchValue: (_sw: string): string => ''
   }
@@ -60,9 +60,12 @@ class HeadlessApp extends EventEmitter {
     const custom = this.customPaths.get(name)
     if (custom) return custom
 
-    const home = process.env.HOME || os.homedir() || '/var/lib/ppgw'
-    const appData = this.customPaths.get('appData') || path.join(home, '.config')
-    const userData = this.customPaths.get('userData') || path.join(appData, this.appName)
+    const dataDirOverride = process.env.PPGW_DATA_DIR?.trim()
+    const home = process.env.HOME || os.homedir() || dataDirOverride || '/var/lib/ppgw'
+    const appData =
+      this.customPaths.get('appData') || dataDirOverride || path.join(home, '.config')
+    const userData =
+      this.customPaths.get('userData') || dataDirOverride || path.join(appData, this.appName)
 
     switch (name) {
       case 'home':
@@ -105,7 +108,7 @@ class HeadlessApp extends EventEmitter {
     return true
   }
 
-  disableHardwareAcceleration(): void {}
+  disableHardwareAcceleration(): void { }
 
   setAsDefaultProtocolClient(_protocol: string): boolean {
     return false
@@ -119,7 +122,7 @@ class HeadlessApp extends EventEmitter {
     return false
   }
 
-  setLoginItemSettings(_settings: Record<string, unknown>): void {}
+  setLoginItemSettings(_settings: Record<string, unknown>): void { }
 
   getLoginItemSettings(): { openAtLogin: boolean } {
     return { openAtLogin: false }
@@ -146,7 +149,7 @@ class HeadlessApp extends EventEmitter {
   exit(exitCode = 0): void {
     if (this.exiting) return
     this.exiting = true
-    const willQuitEvent = { preventDefault: (): void => {} }
+    const willQuitEvent = { preventDefault: (): void => { } }
     this.emit('will-quit', willQuitEvent)
     this.emit('quit', willQuitEvent, exitCode)
     process.exit(exitCode)
@@ -179,8 +182,8 @@ export const net = {
 }
 
 const dummySession = {
-  setProxy: async (_config: unknown): Promise<void> => {},
-  clearCache: async (): Promise<void> => {}
+  setProxy: async (_config: unknown): Promise<void> => { },
+  clearCache: async (): Promise<void> => { }
 }
 
 export const session = {
@@ -224,11 +227,11 @@ export const dialog = {
 
 export class BrowserWindow extends EventEmitter {
   webContents = Object.assign(new EventEmitter(), {
-    send: (_channel: string, ..._args: unknown[]): void => {},
+    send: (_channel: string, ..._args: unknown[]): void => { },
     isDestroyed: (): boolean => true,
     isLoadingMainFrame: (): boolean => false,
     getURL: (): string => '',
-    setWindowOpenHandler: (): void => {}
+    setWindowOpenHandler: (): void => { }
   })
 
   static getAllWindows(): BrowserWindow[] {
@@ -259,15 +262,15 @@ export class BrowserWindow extends EventEmitter {
     return false
   }
 
-  show(): void {}
-  hide(): void {}
-  focus(): void {}
-  close(): void {}
-  destroy(): void {}
-  maximize(): void {}
-  minimize(): void {}
-  restore(): void {}
-  setAlwaysOnTop(_flag: boolean): void {}
+  show(): void { }
+  hide(): void { }
+  focus(): void { }
+  close(): void { }
+  destroy(): void { }
+  maximize(): void { }
+  minimize(): void { }
+  restore(): void { }
+  setAlwaysOnTop(_flag: boolean): void { }
   loadURL(_url: string): Promise<void> {
     return Promise.resolve()
   }
@@ -278,21 +281,21 @@ export class BrowserWindow extends EventEmitter {
 
 export const Menu = {
   buildFromTemplate: (_template: unknown[]): { popup: () => void; closePopup: () => void } => ({
-    popup: () => {},
-    closePopup: () => {}
+    popup: () => { },
+    closePopup: () => { }
   }),
-  setApplicationMenu: (_menu: unknown): void => {}
+  setApplicationMenu: (_menu: unknown): void => { }
 }
 
 export class Tray extends EventEmitter {
   constructor(_image?: unknown) {
     super()
   }
-  setToolTip(_toolTip: string): void {}
-  setTitle(_title: string): void {}
-  setContextMenu(_menu: unknown): void {}
-  setImage(_image: unknown): void {}
-  destroy(): void {}
+  setToolTip(_toolTip: string): void { }
+  setTitle(_title: string): void { }
+  setContextMenu(_menu: unknown): void { }
+  setImage(_image: unknown): void { }
+  destroy(): void { }
 }
 
 function makeStubImage(): {
@@ -304,7 +307,7 @@ function makeStubImage(): {
   const img = {
     isEmpty: () => true,
     resize: () => img,
-    setTemplateImage: (_opt: boolean) => {},
+    setTemplateImage: (_opt: boolean) => { },
     toDataURL: () => ''
   }
   return img
@@ -331,14 +334,14 @@ export class Notification extends EventEmitter {
   static isSupported(): boolean {
     return false
   }
-  show(): void {}
-  close(): void {}
+  show(): void { }
+  close(): void { }
 }
 
 export const globalShortcut = {
   register: (_accelerator: string, _callback: () => void): boolean => false,
-  unregister: (_accelerator: string): void => {},
-  unregisterAll: (): void => {},
+  unregister: (_accelerator: string): void => { },
+  unregisterAll: (): void => { },
   isRegistered: (_accelerator: string): boolean => false
 }
 
@@ -366,14 +369,14 @@ export const screen = {
 }
 
 export const shell = {
-  openExternal: async (_url: string): Promise<void> => {},
+  openExternal: async (_url: string): Promise<void> => { },
   openPath: async (_path: string): Promise<string> => '',
-  showItemInFolder: (_fullPath: string): void => {}
+  showItemInFolder: (_fullPath: string): void => { }
 }
 
 export const clipboard = {
   readText: (): string => '',
-  writeText: (_text: string): void => {}
+  writeText: (_text: string): void => { }
 }
 
 class HeadlessSystemPreferences extends EventEmitter {

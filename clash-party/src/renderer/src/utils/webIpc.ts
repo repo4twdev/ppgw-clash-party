@@ -4,6 +4,35 @@ type IpcListener = (event: Electron.IpcRendererEvent, ...args: unknown[]) => voi
 
 export const isBrowserMode = typeof window !== 'undefined' && !window.electron
 
+let dockerModeFlag = false
+let authDisabledFlag = false
+let webPortFlag = 80
+
+export function setWebRuntimeFlags(status?: Partial<IWebAuthStatus> | null): void {
+  if (!status) return
+  if (typeof status.dockerMode === 'boolean') {
+    dockerModeFlag = status.dockerMode
+  }
+  if (typeof status.authDisabled === 'boolean') {
+    authDisabledFlag = status.authDisabled
+  }
+  if (typeof status.webPort === 'number' && status.webPort > 0) {
+    webPortFlag = status.webPort
+  }
+}
+
+export function isDockerRuntime(): boolean {
+  return dockerModeFlag
+}
+
+export function isWebAuthDisabledRuntime(): boolean {
+  return authDisabledFlag
+}
+
+export function getWebPortRuntime(): number {
+  return webPortFlag
+}
+
 const listenerMap = new Map<string, Set<IpcListener>>()
 let ws: WebSocket | null = null
 let wsConnected = false
@@ -204,7 +233,9 @@ export async function fetchWebAuthStatus(): Promise<IWebAuthStatus> {
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`)
   }
-  return (await res.json()) as IWebAuthStatus
+  const status = (await res.json()) as IWebAuthStatus
+  setWebRuntimeFlags(status)
+  return status
 }
 
 // Install immediately on module import so any subsequent ipc.ts imports have window.electron ready

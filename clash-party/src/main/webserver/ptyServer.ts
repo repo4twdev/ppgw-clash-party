@@ -16,7 +16,7 @@ export interface PtySession {
 const DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
 function resolveAccessibleCwd(): string {
-  const candidates = [process.env.HOME, '/var/lib/ppgw', '/tmp']
+  const candidates = [process.env.PPGW_DATA_DIR, process.env.HOME, '/var/lib/ppgw', '/tmp']
   for (const dir of candidates) {
     if (!dir) continue
     try {

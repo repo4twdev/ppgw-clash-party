@@ -378,6 +378,7 @@
   "sider.cards.sysnet": "网口与 IP",
   "sider.cards.sbweb": "流量与探测",
   "sider.cards.appliance": "固件与维护",
+  "sider.cards.applianceDocker": "安全与终端",
   "network.title": "网络信息",
   "network.ipCard.title": "当前 IP",
   "network.ipAddress": "IP 地址",

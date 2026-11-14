@@ -15,6 +15,7 @@ DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 MIHOMO_VERSION="${MIHOMO_VERSION:-v1.19.15}"
 CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2025.2.1}"
 EDITION="${EDITION:-kiosk}"
+ARCH="${ARCH:-amd64}"
 
 # Default to fast incremental caching & zstd level 6 locally; full clean level 15 in CI
 if [[ "${CI:-}" == "true" ]]; then
@@ -43,6 +44,14 @@ while [[ $# -gt 0 ]]; do
       EDITION="kiosk"
       shift
       ;;
+    -a|--arch)
+      ARCH="$(tr '[:upper:]' '[:lower:]' <<<"${2:-}")"
+      shift 2
+      ;;
+    --arch=*)
+      ARCH="$(tr '[:upper:]' '[:lower:]' <<<"${1#*=}")"
+      shift
+      ;;
     --fast)
       SQUASHFS_LEVEL=3
       USE_CACHE=1
@@ -53,7 +62,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "error: unknown option '$1' (supported: --edition <kiosk|hdmi|web>, --fast, --no-cache)" >&2
+      echo "error: unknown option '$1' (supported: --edition <kiosk|hdmi|web>, --arch <amd64|arm64>, --fast, --no-cache)" >&2
       exit 1
       ;;
   esac
@@ -64,6 +73,25 @@ if [[ "${EDITION}" != "kiosk" && "${EDITION}" != "web" ]]; then
   echo "error: unsupported edition '${EDITION}' (supported: kiosk, hdmi, web)" >&2
   exit 1
 fi
+
+case "${ARCH}" in
+  amd64|x86_64|x64)
+    ARCH="amd64"
+    MIHOMO_ARCH="amd64-compatible"
+    CF_ARCH="amd64"
+    ;;
+  arm64|aarch64)
+    ARCH="arm64"
+    MIHOMO_ARCH="arm64"
+    CF_ARCH="arm64"
+    ;;
+  *)
+    echo "error: unsupported arch '${ARCH}' (supported: amd64, arm64)" >&2
+    exit 1
+    ;;
+esac
+DEBIAN_ARCH="${ARCH}"
+KERNEL_PKG="linux-image-${DEBIAN_ARCH}"
 
 mkdir -p "${WORK_DIR}" "${OUT_DIR}"
 rm -rf "${ROOTFS_DIR}"
@@ -92,7 +120,7 @@ apt-get install -y --no-install-recommends \
   systemd systemd-sysv udev dbus kmod busybox \
   iproute2 nftables iputils-ping curl jq libstdc++6 openssh-server \
   cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
-  linux-image-amd64 initramfs-tools
+  __KERNEL_PKG__ initramfs-tools
 
 groupadd -f -g 7890 mihomo
 groupadd -f ppgw-admin
@@ -113,7 +141,7 @@ apt-get install -y --no-install-recommends \
   systemd systemd-sysv udev dbus kmod busybox \
   iproute2 nftables iputils-ping curl jq openssh-server \
   cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
-  linux-image-amd64 initramfs-tools \
+  __KERNEL_PKG__ initramfs-tools \
   xserver-xorg-core xserver-xorg-input-libinput xserver-xorg-video-fbdev xserver-xorg-video-vesa \
   x11-xserver-utils x11-utils lightdm lightdm-gtk-greeter openbox unclutter \
   libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 libasound2 libgbm1 libdrm2 \
@@ -134,17 +162,18 @@ EOS
 )"
 fi
 
-BASE_KEY="$(printf '%s\n%s\n%s\n' "${EDITION}" "${DEBIAN_MIRROR}" "${BASE_INSTALL_SCRIPT}" | sha256sum | awk '{print substr($1,1,16)}')"
-BASE_TAR="${CACHE_DIR}/base-rootfs-bookworm-${EDITION}-${BASE_KEY}.tar.zst"
+BASE_INSTALL_SCRIPT="${BASE_INSTALL_SCRIPT//__KERNEL_PKG__/${KERNEL_PKG}}"
+BASE_KEY="$(printf '%s\n%s\n%s\n%s\n' "${EDITION}" "${DEBIAN_ARCH}" "${DEBIAN_MIRROR}" "${BASE_INSTALL_SCRIPT}" | sha256sum | awk '{print substr($1,1,16)}')"
+BASE_TAR="${CACHE_DIR}/base-rootfs-bookworm-${EDITION}-${DEBIAN_ARCH}-${BASE_KEY}.tar.zst"
 
 if [[ "${USE_CACHE}" == "1" && -f "${BASE_TAR}" ]]; then
-  echo "[1-2/6] Restoring cached Debian 12 (${EDITION}) base rootfs snapshot (${BASE_TAR##*/})..."
+  echo "[1-2/6] Restoring cached Debian 12 (${EDITION}/${DEBIAN_ARCH}) base rootfs snapshot (${BASE_TAR##*/})..."
   mkdir -p "${ROOTFS_DIR}"
   tar --numeric-owner -C "${ROOTFS_DIR}" -I 'zstd -d -T0' -xf "${BASE_TAR}"
   mount_chroot_vfs
 else
-  echo "[1/6] Bootstrapping minimal Debian 12 (bookworm, edition=${EDITION}) amd64 rootfs..."
-  DEBOOTSTRAP_ARGS=(--arch=amd64 --variant=minbase --include="ca-certificates,apt-utils")
+  echo "[1/6] Bootstrapping minimal Debian 12 (bookworm, edition=${EDITION}, arch=${DEBIAN_ARCH}) rootfs..."
+  DEBOOTSTRAP_ARGS=(--arch="${DEBIAN_ARCH}" --variant=minbase --include="ca-certificates,apt-utils")
   if [[ "${USE_CACHE}" == "1" ]]; then
     mkdir -p "${CACHE_DIR}/debootstrap" "${CACHE_DIR}/apt-archives"
     DEBOOTSTRAP_ARGS+=(--cache-dir="${CACHE_DIR}/debootstrap")
@@ -173,7 +202,7 @@ PRC
     rm -rf "${ROOTFS_DIR}/var/lib/apt/lists/"* "${ROOTFS_DIR}/tmp/"* "${ROOTFS_DIR}/var/tmp/"*
     echo "  -> Saving base rootfs snapshot to ${BASE_TAR} for fast subsequent builds..."
     mkdir -p "${CACHE_DIR}"
-    rm -f "${CACHE_DIR}/base-rootfs-bookworm-${EDITION}-"*.tar.zst
+    rm -f "${CACHE_DIR}/base-rootfs-bookworm-${EDITION}-${DEBIAN_ARCH}-"*.tar.zst
     tar --numeric-owner -C "${ROOTFS_DIR}" -I 'zstd -T0 -3' -cf "${BASE_TAR}.tmp" .
     mv -f "${BASE_TAR}.tmp" "${BASE_TAR}"
     mount_chroot_vfs
@@ -211,13 +240,13 @@ DL_CACHE="${CACHE_DIR}/downloads"
 # Symlink mihomo & mihomo-alpha -> mihomo-smart to avoid bundling 3x ~60 MiB duplicate Go binaries.
 mkdir -p "${ROOTFS_DIR}/opt/clash-party/resources/sidecar" "${ROOTFS_DIR}/opt/clash-party/resources/files"
 if [[ ! -x "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" ]]; then
-  if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/mihomo-smart-amd64" ]]; then
-    cp -f "${DL_CACHE}/mihomo-smart-amd64" "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
+  if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/mihomo-smart-${ARCH}" ]]; then
+    cp -f "${DL_CACHE}/mihomo-smart-${ARCH}" "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
   else
     SMART_VER="$(curl -fsSL "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/version.txt" | tr -d '[:space:]')"
-    curl -fsSL "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/mihomo-linux-amd64-compatible-${SMART_VER}.gz" \
+    curl -fsSL "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/mihomo-linux-${MIHOMO_ARCH}-${SMART_VER}.gz" \
       | gunzip > "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
-    [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" "${DL_CACHE}/mihomo-smart-amd64"
+    [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" "${DL_CACHE}/mihomo-smart-${ARCH}"
   fi
   chmod 0755 "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
 fi
@@ -235,11 +264,11 @@ if [[ ! -f "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin" ]]; then
 fi
 
 if [[ ! -x "${ROOTFS_DIR}/usr/bin/cloudflared" ]]; then
-  CF_CACHED="${DL_CACHE}/cloudflared-${CLOUDFLARED_VERSION}-amd64"
+  CF_CACHED="${DL_CACHE}/cloudflared-${CLOUDFLARED_VERSION}-${ARCH}"
   if [[ "${USE_CACHE}" == "1" && -f "${CF_CACHED}" ]]; then
     cp -f "${CF_CACHED}" "${ROOTFS_DIR}/usr/bin/cloudflared"
   else
-    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${CF_ARCH}" \
       -o "${ROOTFS_DIR}/usr/bin/cloudflared"
     [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/usr/bin/cloudflared" "${CF_CACHED}"
   fi

@@ -16,6 +16,9 @@ import {
   DEFAULT_USE_NAMESERVER_POLICY
 } from '../../shared/appConfig'
 
+const isDockerMode = process.env.PPGW_DOCKER === '1'
+const DOCKER_HIDDEN_SIDER_CARDS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb'])
+
 export const defaultConfig: IAppConfig = {
   mcpEnabled: false,
   mcpPort: 28765,
@@ -61,14 +64,16 @@ export const defaultConfig: IAppConfig = {
   networkLatencyTargets: [],
   networkInfoCardOrder: DEFAULT_NETWORK_INFO_CARD_ORDER,
   useNameserverPolicy: DEFAULT_USE_NAMESERVER_POLICY,
-  controlDns: DEFAULT_CONTROL_DNS,
+  controlDns: isDockerMode ? true : DEFAULT_CONTROL_DNS,
   disableDnsOverrideGuard: false,
   controlSniff: DEFAULT_CONTROL_SNIFF,
   floatingWindowCompatMode: true,
   disableHardwareAcceleration: false,
   hideConnectionCardWave: false,
   nameserverPolicy: DEFAULT_NAMESERVER_POLICY,
-  siderOrder: DEFAULT_SIDER_ORDER,
+  siderOrder: isDockerMode
+    ? DEFAULT_SIDER_ORDER.filter((key) => !DOCKER_HIDDEN_SIDER_CARDS.has(key))
+    : DEFAULT_SIDER_ORDER,
   lastSelectedSiderCard: 'proxy',
   siderWidth: 250,
   sysProxy: { enable: false, mode: 'manual' },
@@ -76,9 +81,9 @@ export const defaultConfig: IAppConfig = {
   showMixedPort: DEFAULT_MIHOMO_PORTS.mixed,
   enableMixedPort: true,
   showSocksPort: DEFAULT_MIHOMO_PORTS.socks,
-  enableSocksPort: true,
+  enableSocksPort: !isDockerMode,
   showHttpPort: DEFAULT_MIHOMO_PORTS.http,
-  enableHttpPort: true,
+  enableHttpPort: !isDockerMode,
   showRedirPort: DEFAULT_MIHOMO_PORTS.redir,
   enableRedirPort: false,
   showTproxyPort: DEFAULT_MIHOMO_PORTS.tproxy,
@@ -96,11 +101,11 @@ export const defaultControledMihomoConfig: Partial<IMihomoConfig> = {
   ipv6: true,
   mode: 'rule',
   'mixed-port': DEFAULT_MIHOMO_PORTS.mixed,
-  'socks-port': DEFAULT_MIHOMO_PORTS.socks,
-  port: DEFAULT_MIHOMO_PORTS.http,
+  'socks-port': isDockerMode ? 0 : DEFAULT_MIHOMO_PORTS.socks,
+  port: isDockerMode ? 0 : DEFAULT_MIHOMO_PORTS.http,
   'redir-port': DEFAULT_MIHOMO_PORTS.redir,
   'tproxy-port': DEFAULT_MIHOMO_PORTS.tproxy,
-  'allow-lan': false,
+  'allow-lan': isDockerMode,
   'unified-delay': true,
   'tcp-concurrent': false,
   'log-level': 'info',

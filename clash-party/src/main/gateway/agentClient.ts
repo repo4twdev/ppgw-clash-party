@@ -1,7 +1,10 @@
+import { execFile } from 'child_process'
 import http from 'http'
 import os from 'os'
 import path from 'path'
+import { promisify } from 'util'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises'
 import {
   DEFAULT_GATEWAY_CONFIG,
   DEFAULT_NETWORK_CONFIG,
@@ -13,12 +16,23 @@ import {
   type ISystemStatus
 } from '../../shared/gateway'
 
+const execFilePromise = promisify(execFile)
+const TRANSIENT_DATA_ENTRIES = new Set(['work', 'test', 'cache', 'logs', '.factory-reset', 'auth'])
+
+export function isDockerMode(): boolean {
+  return process.env.PPGW_DOCKER === '1'
+}
+
 export function getAgentSocketPath(): string {
   return process.env.PPGW_AGENT_SOCK || '/run/ppgw-agent.sock'
 }
 
 function getFallbackDir(): string {
-  const dir = process.env.PPGW_FALLBACK_DIR || path.join(os.tmpdir(), 'ppgw-dev-fallback')
+  const dir =
+    process.env.PPGW_FALLBACK_DIR ||
+    (process.env.PPGW_DATA_DIR
+      ? path.join(process.env.PPGW_DATA_DIR, 'auth')
+      : path.join(os.tmpdir(), 'ppgw-dev-fallback'))
   mkdirSync(dir, { recursive: true })
   return dir
 }
@@ -73,8 +87,9 @@ function collectFallbackStatus(): ISystemStatus {
     })
   }
 
+  const docker = isDockerMode()
   return {
-    version: '0.1.0-dev',
+    version: process.env.PPGW_APP_VERSION || (docker ? '0.1.0' : '0.1.0-dev'),
     hostname: os.hostname(),
     kernel: os.release(),
     arch: os.arch(),
@@ -92,7 +107,8 @@ function collectFallbackStatus(): ISystemStatus {
     },
     gateway,
     network,
-    dry_run: true
+    dry_run: !docker,
+    docker_mode: docker
   }
 }
 
@@ -181,7 +197,27 @@ function isSocketMissingError(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EACCES'
 }
 
+function saveFallbackGatewayConfig(cfg: IGatewayConfig): IApplyResult {
+  const prev = readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
+  const cold =
+    prev.fake_cidr !== cfg.fake_cidr ||
+    prev.udp_enable !== cfg.udp_enable ||
+    prev.udp_max_sessions !== cfg.udp_max_sessions ||
+    prev.net_rec !== cfg.net_rec
+  writeFallbackJson('gateway.json', cfg)
+  return {
+    ok: true,
+    reload_type: isDockerMode() ? 'acl_updated' : cold ? 'cold_restart' : 'hot_sighup',
+    message: isDockerMode()
+      ? 'Container security configuration saved'
+      : 'Saved in development fallback mode (sb-agent socket not running)'
+  }
+}
+
 export async function agentGetStatus(): Promise<ISystemStatus> {
+  if (isDockerMode()) {
+    return collectFallbackStatus()
+  }
   try {
     return await agentJson<ISystemStatus>('GET', '/v1/status')
   } catch (err) {
@@ -193,6 +229,9 @@ export async function agentGetStatus(): Promise<ISystemStatus> {
 }
 
 export async function agentGetGatewayConfig(): Promise<IGatewayConfig> {
+  if (isDockerMode()) {
+    return readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
+  }
   try {
     return await agentJson<IGatewayConfig>('GET', '/v1/gateway')
   } catch (err) {
@@ -204,28 +243,23 @@ export async function agentGetGatewayConfig(): Promise<IGatewayConfig> {
 }
 
 export async function agentApplyGatewayConfig(cfg: IGatewayConfig): Promise<IApplyResult> {
+  if (isDockerMode()) {
+    return saveFallbackGatewayConfig(cfg)
+  }
   try {
     return await agentJson<IApplyResult>('POST', '/v1/gateway/apply', cfg)
   } catch (err) {
     if (isSocketMissingError(err)) {
-      const prev = readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
-      const cold =
-        prev.fake_cidr !== cfg.fake_cidr ||
-        prev.udp_enable !== cfg.udp_enable ||
-        prev.udp_max_sessions !== cfg.udp_max_sessions ||
-        prev.net_rec !== cfg.net_rec
-      writeFallbackJson('gateway.json', cfg)
-      return {
-        ok: true,
-        reload_type: cold ? 'cold_restart' : 'hot_sighup',
-        message: 'Saved in development fallback mode (sb-agent socket not running)'
-      }
+      return saveFallbackGatewayConfig(cfg)
     }
     throw err
   }
 }
 
 export async function agentGetNetworkConfig(): Promise<INetworkConfig> {
+  if (isDockerMode()) {
+    return readFallbackJson<INetworkConfig>('network.json', DEFAULT_NETWORK_CONFIG)
+  }
   try {
     return await agentJson<INetworkConfig>('GET', '/v1/network')
   } catch (err) {
@@ -237,6 +271,14 @@ export async function agentGetNetworkConfig(): Promise<INetworkConfig> {
 }
 
 export async function agentApplyNetworkConfig(cfg: INetworkConfig): Promise<IApplyResult> {
+  if (isDockerMode()) {
+    writeFallbackJson('network.json', cfg)
+    return {
+      ok: true,
+      reload_type: 'noop',
+      message: 'Host network configuration is managed by Docker'
+    }
+  }
   try {
     return await agentJson<IApplyResult>('POST', '/v1/network/apply', cfg)
   } catch (err) {
@@ -253,6 +295,13 @@ export async function agentApplyNetworkConfig(cfg: INetworkConfig): Promise<IApp
 }
 
 export async function agentResetNetworkDhcp(): Promise<IApplyResult> {
+  if (isDockerMode()) {
+    return {
+      ok: true,
+      reload_type: 'noop',
+      message: 'Host network configuration is managed by Docker'
+    }
+  }
   try {
     return await agentJson<IApplyResult>('POST', '/v1/network/reset-dhcp')
   } catch (err) {
@@ -269,27 +318,242 @@ export async function agentResetNetworkDhcp(): Promise<IApplyResult> {
 }
 
 export async function agentApplySsh(req: ISshRequest): Promise<IApplyResult> {
+  if (isDockerMode()) {
+    throw new Error('SSH management is disabled in Docker mode')
+  }
   return await agentJson<IApplyResult>('POST', '/v1/ssh', req)
 }
 
-export async function agentExportBackup(): Promise<Buffer> {
-  const res = await requestUnixSocket('GET', '/v1/backup/export', undefined, 'application/json', 60000)
-  if (res.statusCode >= 400) {
-    throw new Error(`Backup export failed (${res.statusCode}): ${res.body.toString('utf-8')}`)
+function validateArchiveEntries(listing: string): void {
+  for (const rawLine of listing.split(/\r?\n/)) {
+    const entry = rawLine.trim()
+    if (!entry) continue
+    if (entry.startsWith('/') || entry.startsWith('\\')) {
+      throw new Error(`Unsafe path in backup archive: ${entry}`)
+    }
+    const segments = entry.split(/[/\\]+/)
+    if (segments.includes('..')) {
+      throw new Error(`Unsafe path traversal in backup archive: ${entry}`)
+    }
   }
-  return res.body
+}
+
+async function copyDirectorySafe(
+  srcDir: string,
+  dstDir: string,
+  excludedTopNames?: Set<string>
+): Promise<void> {
+  await mkdir(dstDir, { recursive: true })
+  const entries = await readdir(srcDir, { withFileTypes: true })
+  for (const entry of entries) {
+    if (excludedTopNames && excludedTopNames.has(entry.name)) continue
+    const srcPath = path.join(srcDir, entry.name)
+    const dstPath = path.join(dstDir, entry.name)
+    const st = await lstat(srcPath)
+    if (st.isSymbolicLink()) continue
+    if (st.isDirectory()) {
+      await copyDirectorySafe(srcPath, dstPath)
+    } else if (st.isFile()) {
+      await cp(srcPath, dstPath, { force: true })
+    }
+  }
+}
+
+async function reloadInMemoryConfigsAndRestartCore(wasRunning?: boolean): Promise<void> {
+  const { initBasic } = await import('../utils/init')
+  await initBasic(true)
+  const [{ getAppConfig, getControledMihomoConfig, getOverrideConfig, getProfileConfig }, { getPluginConfig }] =
+    await Promise.all([import('../config'), import('../config/plugin')])
+  await Promise.all([
+    getAppConfig(true),
+    getControledMihomoConfig(true),
+    getProfileConfig(true),
+    getOverrideConfig(true),
+    getPluginConfig(true)
+  ])
+  const { hasCoreProcess, restartCore } = await import('../core/manager')
+  if (wasRunning || hasCoreProcess()) {
+    await restartCore(true)
+  }
+}
+
+async function exportBackupLocal(): Promise<Buffer> {
+  const { dataDir } = await import('../utils/dirs')
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'ppgw-backup-export-'))
+  try {
+    const stageRoot = path.join(tmpDir, 'stage')
+    const dataStage = path.join(stageRoot, 'data')
+    await mkdir(dataStage, { recursive: true })
+
+    const currentDataDir = dataDir()
+    if (existsSync(currentDataDir)) {
+      await copyDirectorySafe(currentDataDir, dataStage, TRANSIENT_DATA_ENTRIES)
+    }
+
+    const gatewayJsonSrc = path.join(getFallbackDir(), 'gateway.json')
+    if (existsSync(gatewayJsonSrc)) {
+      await mkdir(path.join(dataStage, 'auth'), { recursive: true })
+      await cp(gatewayJsonSrc, path.join(dataStage, 'auth', 'gateway.json'), { force: true })
+    }
+
+    const archivePath = path.join(tmpDir, 'backup.tar.gz')
+    await execFilePromise('tar', ['-czf', archivePath, '-C', stageRoot, 'data'])
+    return await readFile(archivePath)
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+async function importBackupLocal(tarGz: Buffer): Promise<IApplyResult> {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'ppgw-backup-import-'))
+  try {
+    const archivePath = path.join(tmpDir, 'backup.tar.gz')
+    const extractDir = path.join(tmpDir, 'extracted')
+    await mkdir(extractDir, { recursive: true })
+    await writeFile(archivePath, tarGz)
+
+    const { stdout: listing } = await execFilePromise('tar', ['-tzf', archivePath])
+    validateArchiveEntries(listing)
+
+    await execFilePromise('tar', ['--no-same-owner', '-xzf', archivePath, '-C', extractDir])
+
+    const dockerSourceData = path.join(extractDir, 'data')
+    const applianceSourceData = path.join(extractDir, 'var', 'lib', 'clash-party')
+    const sourceDataDir = existsSync(dockerSourceData)
+      ? dockerSourceData
+      : existsSync(applianceSourceData)
+        ? applianceSourceData
+        : null
+
+    if (!sourceDataDir) {
+      throw new Error('Invalid backup archive: missing data or var/lib/clash-party directory')
+    }
+
+    const { dataDir } = await import('../utils/dirs')
+    const targetDataDir = dataDir()
+    await copyDirectorySafe(sourceDataDir, targetDataDir, TRANSIENT_DATA_ENTRIES)
+
+    const authFromDocker = path.join(dockerSourceData, 'auth', 'gateway.json')
+    const authFromAppliance = path.join(extractDir, 'etc', 'ppgw', 'gateway.json')
+    const gatewaySource = existsSync(authFromDocker)
+      ? authFromDocker
+      : existsSync(authFromAppliance)
+        ? authFromAppliance
+        : null
+    if (gatewaySource) {
+      await cp(gatewaySource, path.join(getFallbackDir(), 'gateway.json'), { force: true })
+    }
+
+    await reloadInMemoryConfigsAndRestartCore()
+
+    return {
+      ok: true,
+      reload_type: 'backup_restore',
+      message: '配置备份已恢复并重新加载核心'
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+async function factoryResetLocal(): Promise<IApplyResult> {
+  const { closeTrafficUsageDatabase } = await import('../traffic/database')
+  await closeTrafficUsageDatabase().catch(() => {})
+
+  const { hasCoreProcess, stopCore } = await import('../core/manager')
+  const wasRunning = hasCoreProcess()
+  if (wasRunning) {
+    await stopCore(true).catch(() => {})
+  }
+
+  const { dataDir } = await import('../utils/dirs')
+  const targetDataDir = dataDir()
+  const entriesToClear = [
+    'config.yaml',
+    'mihomo.yaml',
+    'profile.yaml',
+    'override.yaml',
+    'plugin.yaml',
+    'local-config.yaml',
+    'local-config.generated.yaml',
+    'traffic-usage.db',
+    'traffic-usage.db-wal',
+    'traffic-usage.db-shm',
+    'profiles',
+    'override',
+    'rules',
+    'themes',
+    'plugin-vault',
+    path.join('work', 'config.yaml')
+  ]
+  await Promise.all(
+    entriesToClear.map((rel) => rm(path.join(targetDataDir, rel), { recursive: true, force: true }))
+  )
+  await rm(path.join(getFallbackDir(), 'gateway.json'), { force: true })
+  await rm(path.join(targetDataDir, '.factory-reset'), { force: true })
+
+  const { clearAllSessions, ensureInitialWebPasswordFromEnv } = await import('./auth')
+  clearAllSessions()
+
+  await reloadInMemoryConfigsAndRestartCore(wasRunning)
+  await ensureInitialWebPasswordFromEnv()
+
+  return {
+    ok: true,
+    reload_type: 'factory_reset',
+    message: isDockerMode()
+      ? '容器配置已恢复出厂默认并重启内核'
+      : 'Reset fallback configuration to defaults'
+  }
+}
+
+export async function agentExportBackup(): Promise<Buffer> {
+  if (isDockerMode()) {
+    return await exportBackupLocal()
+  }
+  try {
+    const res = await requestUnixSocket(
+      'GET',
+      '/v1/backup/export',
+      undefined,
+      'application/json',
+      60000
+    )
+    if (res.statusCode >= 400) {
+      throw new Error(`Backup export failed (${res.statusCode}): ${res.body.toString('utf-8')}`)
+    }
+    return res.body
+  } catch (err) {
+    if (isSocketMissingError(err)) {
+      return await exportBackupLocal()
+    }
+    throw err
+  }
 }
 
 export async function agentImportBackup(tarGz: Buffer): Promise<IApplyResult> {
-  const res = await requestUnixSocket('POST', '/v1/backup/import', tarGz, 'application/gzip', 60000)
-  const parsed = JSON.parse(res.body.toString('utf-8')) as IApplyResult & { error?: string }
-  if (res.statusCode >= 400) {
-    throw new Error(parsed.error || `Backup import failed (${res.statusCode})`)
+  if (isDockerMode()) {
+    return await importBackupLocal(tarGz)
   }
-  return parsed
+  try {
+    const res = await requestUnixSocket('POST', '/v1/backup/import', tarGz, 'application/gzip', 60000)
+    const parsed = JSON.parse(res.body.toString('utf-8')) as IApplyResult & { error?: string }
+    if (res.statusCode >= 400) {
+      throw new Error(parsed.error || `Backup import failed (${res.statusCode})`)
+    }
+    return parsed
+  } catch (err) {
+    if (isSocketMissingError(err)) {
+      return await importBackupLocal(tarGz)
+    }
+    throw err
+  }
 }
 
 export async function agentStageUpgrade(updBytes: Buffer): Promise<IApplyResult> {
+  if (isDockerMode()) {
+    throw new Error('.upd firmware upgrade is not supported in Docker mode')
+  }
   const res = await requestUnixSocket(
     'POST',
     '/v1/upgrade',
@@ -305,5 +569,15 @@ export async function agentStageUpgrade(updBytes: Buffer): Promise<IApplyResult>
 }
 
 export async function agentFactoryReset(): Promise<IApplyResult> {
-  return await agentJson<IApplyResult>('POST', '/v1/factory-reset')
+  if (isDockerMode()) {
+    return await factoryResetLocal()
+  }
+  try {
+    return await agentJson<IApplyResult>('POST', '/v1/factory-reset')
+  } catch (err) {
+    if (isSocketMissingError(err)) {
+      return await factoryResetLocal()
+    }
+    throw err
+  }
 }

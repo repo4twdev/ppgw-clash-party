@@ -154,11 +154,12 @@ export type LocalRuleChange =
   | { action: 'reorder'; order: number[] }
 
 export function defaultLocalDraft(): LocalDraft {
+  const allowLan = typeof process !== 'undefined' && process.env?.PPGW_DOCKER === '1'
   return {
     sources: [],
     modules: {
       general:
-        'mixed-port: 7890\nmode: rule\nlog-level: info\nallow-lan: false\nipv6: true\nprofile:\n  store-selected: true\n',
+        `mixed-port: 7890\nmode: rule\nlog-level: info\nallow-lan: ${allowLan}\nipv6: true\nprofile:\n  store-selected: true\n`,
       proxies: '[]\n',
       'proxy-providers': '{}\n',
       'proxy-groups':

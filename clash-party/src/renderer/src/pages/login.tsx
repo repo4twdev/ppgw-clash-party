@@ -56,6 +56,9 @@ const LoginPage: React.FC<LoginPageProps> = ({ initialStatus, onAuthenticated })
     }
   }
 
+  const dockerMode = Boolean(initialStatus.dockerMode)
+  const webPort = initialStatus.webPort || (dockerMode ? 8080 : 80)
+
   return (
     <div className="min-h-screen w-full flex items-center justify-center bg-background p-4">
       <Card className="w-full max-w-md shadow-2xl border border-default-200/60">
@@ -68,12 +71,14 @@ const LoginPage: React.FC<LoginPageProps> = ({ initialStatus, onAuthenticated })
               <div>
                 <h1 className="text-xl font-bold text-foreground">PPGW × Clash Party</h1>
                 <p className="text-xs text-foreground-500">
-                  Transparent Gateway Appliance · 混血透明网关控制台
+                  {dockerMode
+                    ? 'Docker Proxy Edition · 容器代理控制台'
+                    : 'Transparent Gateway Appliance · 混血透明网关控制台'}
                 </p>
               </div>
             </div>
             <Chip size="sm" variant="flat" color="primary">
-              :80 Web
+              :{webPort} Web
             </Chip>
           </div>
         </CardHeader>
@@ -89,13 +94,17 @@ const LoginPage: React.FC<LoginPageProps> = ({ initialStatus, onAuthenticated })
                   首次登录安全初始化（尚未配置管理密码）
                 </p>
                 <p>
-                  当前网关尚未设置 Web 访问密码。为保护 Mihomo 核心、透明防火墙与终端权限，请立即设置管理密码。
+                  {dockerMode
+                    ? '当前容器尚未设置 Web 访问密码。为保护 Mihomo 核心、订阅配置与容器终端权限，请立即设置管理密码。'
+                    : '当前网关尚未设置 Web 访问密码。为保护 Mihomo 核心、透明防火墙与终端权限，请立即设置管理密码。'}
                 </p>
               </div>
             </div>
           ) : (
             <p className="text-sm text-foreground-500 mb-4">
-              请输入网关 Web 管理密码以解锁控制台。HDMI 本地屏幕 Kiosk 模式无需此密码。
+              {dockerMode
+                ? '请输入容器控制台 Web 管理密码以解锁控制台。'
+                : '请输入网关 Web 管理密码以解锁控制台。HDMI 本地屏幕 Kiosk 模式无需此密码。'}
             </p>
           )}
 

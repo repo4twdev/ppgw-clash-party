@@ -6,6 +6,7 @@ import { CSS } from '@dnd-kit/utilities'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import React from 'react'
 import { useTranslation } from 'react-i18next'
+import { isDockerRuntime } from '@renderer/utils/webIpc'
 import SiderItem from './sider-item'
 
 interface Props {
@@ -17,6 +18,7 @@ const ApplianceCard: React.FC<Props> = (props) => {
   const { t } = useTranslation()
   const { appConfig } = useAppConfig()
   const { iconOnly, expanded } = props
+  const cardLabel = t(isDockerRuntime() ? 'sider.cards.applianceDocker' : 'sider.cards.appliance')
   const { applianceCardStatus = 'col-span-2', disableAnimations = false } = appConfig || {}
   const location = useLocation()
   const match = location.pathname.includes('/appliance')
@@ -36,7 +38,7 @@ const ApplianceCard: React.FC<Props> = (props) => {
     return (
       <SiderItem
         className={applianceCardStatus}
-        title={t('sider.cards.appliance')}
+        title={cardLabel}
         route="/appliance"
         icon={<IoConstructOutline className="text-[20px]" />}
         expanded={expanded}
@@ -80,7 +82,7 @@ const ApplianceCard: React.FC<Props> = (props) => {
           <h3
             className={`text-md font-bold text-ellipsis whitespace-nowrap overflow-hidden ${match ? 'text-primary-foreground' : 'text-foreground'}`}
           >
-            {t('sider.cards.appliance')}
+            {cardLabel}
           </h3>
         </CardFooter>
       </Card>

@@ -28,10 +28,28 @@ const platform = process.platform
 // CI 交叉编译（如 ubuntu x64 宿主构建 arm64 包）时，若参数未传递到位，
 // 会误用宿主机的 x64 架构下载 sidecar，导致 arm64 包内混入 x64 二进制
 const SUPPORTED_ARCHS = ['x64', 'ia32', 'arm64']
+const rawArgs = process.argv.slice(2)
+const smartOnly =
+  rawArgs.includes('--smart-only') ||
+  process.env.PPGW_SMART_ONLY === '1' ||
+  process.env.PPGW_SMART_ONLY === 'true'
+const SMART_ONLY_TASKS = new Set([
+  'mihomo-smart',
+  'smartmodel',
+  'mmdb',
+  'metadb',
+  'geosite',
+  'geoip',
+  'asn'
+])
+
 function resolveTargetArch() {
-  const args = process.argv.slice(2)
-  if (args.length !== 0) {
-    return args[0].replace('--', '')
+  for (const raw of rawArgs) {
+    if (raw === '--smart-only') continue
+    const candidate = raw.replace(/^--/, '')
+    if (SUPPORTED_ARCHS.includes(candidate)) {
+      return candidate
+    }
   }
   const npmArch = process.env.npm_config_arch
   if (npmArch && SUPPORTED_ARCHS.includes(npmArch)) {
@@ -553,8 +571,10 @@ const tasks = [
   }
 ]
 
+const activeTasks = smartOnly ? tasks.filter((t) => SMART_ONLY_TASKS.has(t.name)) : tasks
+
 async function runTask() {
-  const task = tasks.shift()
+  const task = activeTasks.shift()
   if (!task) return
   if (task.winOnly && platform !== 'win32') return runTask()
   if (task.linuxOnly && platform !== 'linux') return runTask()

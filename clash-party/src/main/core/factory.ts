@@ -177,12 +177,12 @@ export async function generateProfile(
   const dnsGuard = local
     ? { controlDns: false, autoDisabled: false, fingerprint: null, request: null }
     : evaluateDnsOverrideGuard(
-        profileId ?? 'default',
-        baseProfile,
-        controlDnsSetting,
-        options.updateRuntimeConfig !== false,
-        !disableDnsOverrideGuard
-      )
+      profileId ?? 'default',
+      baseProfile,
+      controlDnsSetting,
+      options.updateRuntimeConfig !== false,
+      !disableDnsOverrideGuard
+    )
   const { controlDns } = dnsGuard
   const profileWithNormalOverride = await applyOverrides(
     baseProfile,
@@ -240,24 +240,9 @@ export async function generateProfile(
     delete partialProfile['external-ui']
     delete partialProfile['external-ui-url']
   }
-  // PPGW x Clash Party Gateway Sandbox Enforcement:
-  // 1. Inject a dedicated loopback listener (127.0.0.1:1080) for sniffbox outbound traffic,
-  //    preserving Clash Party's own mixed-port (7890) / socks-port (7891) / http-port (7892),
-  //    allow-lan, lan-allowed-ips, and authentication settings for LAN clients!
-  // 2. Lock routing-mark=255, tun.enable=false, redir/tproxy=0, and prevent :53 DNS hijack conflicts.
-  const reservedGatewayPorts = new Set([53, 80, 1079, 1080, 1081, 1082, 17880])
-  if (profile['mixed-port'] && reservedGatewayPorts.has(Number(profile['mixed-port']))) {
-    profile['mixed-port'] = 7890
-  }
-  if (profile['socks-port'] && reservedGatewayPorts.has(Number(profile['socks-port']))) {
-    profile['socks-port'] = 7891
-  }
-  if (profile.port && reservedGatewayPorts.has(Number(profile.port))) {
-    profile.port = 7892
-  }
+  const isDockerMode = process.env.PPGW_DOCKER === '1'
   profile['redir-port'] = 0
   profile['tproxy-port'] = 0
-  profile['routing-mark'] = 255
   profile.tun = { ...(profile.tun || DEFAULT_MIHOMO_TUN_CONFIG), enable: false }
 
   const skipAuth = new Set(profile['skip-auth-prefixes'] || [])
@@ -265,33 +250,57 @@ export async function generateProfile(
   skipAuth.add('::1/128')
   profile['skip-auth-prefixes'] = Array.from(skipAuth)
 
-  const userListeners = Array.isArray(profile.listeners)
-    ? profile.listeners.filter(
+  if (!isDockerMode) {
+    // PPGW x Clash Party Gateway Sandbox Enforcement:
+    // 1. Inject a dedicated loopback listener (127.0.0.1:1080) for sniffbox outbound traffic,
+    //    preserving Clash Party's own mixed-port (7890) / socks-port (7891) / http-port (7892),
+    //    allow-lan, lan-allowed-ips, and authentication settings for LAN clients!
+    // 2. Lock routing-mark=255, tun.enable=false, redir/tproxy=0, and prevent :53 DNS hijack conflicts.
+    const reservedGatewayPorts = new Set([53, 80, 1079, 1080, 1081, 1082, 17880])
+    if (profile['mixed-port'] && reservedGatewayPorts.has(Number(profile['mixed-port']))) {
+      profile['mixed-port'] = 7890
+    }
+    if (profile['socks-port'] && reservedGatewayPorts.has(Number(profile['socks-port']))) {
+      profile['socks-port'] = 7891
+    }
+    if (profile.port && reservedGatewayPorts.has(Number(profile.port))) {
+      profile.port = 7892
+    }
+    profile['routing-mark'] = 255
+
+    const userListeners = Array.isArray(profile.listeners)
+      ? profile.listeners.filter(
         (item) =>
           item &&
           typeof item === 'object' &&
           item.name !== 'ppgw-loopback-socks' &&
           Number(item.port) !== 1080
       )
-    : []
-  profile.listeners = [
-    {
-      name: 'ppgw-loopback-socks',
-      type: 'socks',
-      port: 1080,
-      listen: '127.0.0.1',
-      udp: true
-    },
-    ...userListeners
-  ]
+      : []
+    profile.listeners = [
+      {
+        name: 'ppgw-loopback-socks',
+        type: 'socks',
+        port: 1080,
+        listen: '127.0.0.1',
+        udp: true
+      },
+      ...userListeners
+    ]
 
-  if (profile.dns?.listen) {
+    if (profile.dns?.listen) {
+      const listenVal = String(profile.dns.listen).trim()
+      if (listenVal.endsWith(':53') || listenVal === '53') {
+        delete profile.dns.listen
+      }
+    }
+    await applyGatewayDnsBurn(profile)
+  } else if (process.env.PPGW_ALLOW_DNS_53 !== '1' && profile.dns?.listen) {
     const listenVal = String(profile.dns.listen).trim()
     if (listenVal.endsWith(':53') || listenVal === '53') {
       delete profile.dns.listen
     }
   }
-  await applyGatewayDnsBurn(profile)
 
   const nextRuntimeConfigStr = stringify(profile)
   const coreProfile = { ...profile }
@@ -305,7 +314,7 @@ export async function generateProfile(
   }
   await atomicWriteFile(
     options.outputPath ??
-      (diffWorkDir ? mihomoWorkConfigPath(profileId) : mihomoWorkConfigPath('work')),
+    (diffWorkDir ? mihomoWorkConfigPath(profileId) : mihomoWorkConfigPath('work')),
     coreConfigStr
   )
   if (options.updateRuntimeConfig !== false) {

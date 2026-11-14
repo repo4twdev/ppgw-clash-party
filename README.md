@@ -23,8 +23,9 @@
 
 - `sniffbox/`：精简后的 Rust 数据面 (`crates/sniffbox`, `crates/sb-dns`, `crates/sb-ppgw`, `crates/sb-web`) 与特权管理守护进程 (`crates/sb-agent`)
 - `clash-party/`：硬 Fork 定制版 Clash Party（默认启用 `mihomo-smart` 内核与 Smart 覆写、预置 `extra/sidecar/` 与 `extra/files/Model.bin`，含 `src/main/gateway/`, `src/main/webserver/`, `src/renderer/src/utils/webIpc.ts` 及 `login` / `gateway` / `sysnet` / `sbweb` / `appliance` 五大新增页面）
+- `docker/`、`Dockerfile`、`docker-compose.yml`：无特权多架构（`linux/amd64` / `linux/arm64`）Docker 独立代理版镜像定义与入口脚本（仅运行纯 Node Web 控制台 + `mihomo-smart` 对外提供 `:7890` 混合 SOCKS5/HTTP 代理，不含 `sniffbox` 与网卡配置）
 - `image-builder/`：Debian 12 SquashFS + OverlayFS 固件构建脚本、systemd 服务单元、initramfs 钩子与 Openbox Kiosk 配置
-- `.github/workflows/build-appliance.yml`：GitHub Actions 全自动构建发布流水线
+- `.github/workflows/`：包含完整固件构建（`build-appliance.yml`）与多架构 Docker 镜像发布（`build-docker.yml`）流水线
 
 ## 本地开发与构建命令
 
@@ -83,3 +84,55 @@ docker run --rm --privileged -v /dev:/dev -v "$PWD:/workspace" ppgw-appliance-bu
 - **第二代虚拟机（UEFI，推荐）**：创建虚拟机挂载 `.vhdx` 后，在 **虚拟机设置 → 安全 (Security)** 中取消勾选 **启用安全启动 (Enable Secure Boot)** 即可正常引导。
 - **第一代虚拟机（Legacy BIOS）**：将 `.vhdx` 挂载至 IDE 控制器即可直接引导。
 - 如需扩大数据分区容量，可在 Hyper-V 管理器中编辑磁盘扩容 `.vhdx`，下次开机时 `initramfs` 会自动将 `PPGW_DATA` 分区扩容至 100%。
+
+## Docker 独立代理版 (Unprivileged SOCKS5 / HTTP Proxy Edition)
+
+面向仅需容器化对外提供 SOCKS5 / HTTP 代理（无需接管宿主机网卡、`nftables` 透明网关或 `sniffbox`）的场景，提供纯无特权多架构（`linux/amd64`、`linux/arm64`）Docker 镜像。
+
+### 核心差异与特性
+
+- **无 `sniffbox` / 无需 `--privileged` 或 `CAP_NET_ADMIN`**：纯 Node.js 24 Web 控制台 + `mihomo-smart` 核心（内嵌离线 LightGBM `Model.bin` 与 MetaCubeX Geo 数据库）。
+- **直出混合代理端口 `:7890`**：容器默认启用 `mixed-port: 7890`（`allow-lan: true`、`bind-address: '*'`），同一端口同时提供 **SOCKS5 (TCP + UDP)** 与 **HTTP** 代理；不再注入透明网关专用的 `127.0.0.1:1080`、`:53` DNS 监听或 `routing-mark: 255`。
+- **精简安全与维护控制台 (`:8080`)**：默认进入 `/proxies` 节点面板，自动隐藏 `透明网关引擎`、`网口与 IP`、`流量与探测` 页面，保留密码/ACL 控制、嵌入式 Web 终端、`/data` 全量 `.tar.gz` 备份恢复与一键重置。
+- **单卷持久化 (`/data`)**：订阅节点、规则、核心工作目录、流量数据库与 Web 登录密码统一持久化在 `/data`。
+
+### 快速启动
+
+```bash
+# 方式一：使用 Docker Compose（本地构建并启动）
+docker compose up -d
+
+# 方式二：直接 docker run（无需任何特权参数）
+docker run -d \
+  --name ppgw-clash-party \
+  --restart unless-stopped \
+  -p 8080:8080/tcp \
+  -p 7890:7890/tcp \
+  -p 7890:7890/udp \
+  -v "$(pwd)/data:/data" \
+  -e TZ=Asia/Shanghai \
+  ppgw-clash-party:latest
+```
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PPGW_WEB_PORT` | `8080` | Web 控制台监听端口 |
+| `PPGW_WEB_PASSWORD` | 空 | 首次启动 `/data` 为空时预置管理密码（至少 4 位）；不设置则保留首次访问网页向导设置 |
+| `PPGW_DISABLE_AUTH` | `0` | 设为 `1` 或 `true` 时关闭 Web 登录鉴权（仅建议用于受信任内网） |
+| `PPGW_DATA_DIR` | `/data` | 容器内部持久化数据目录 |
+| `PUID` / `PGID` | `0` / `0` | 默认 `root` 运行；指定非零 UID/GID 时入口脚本会自动 `chown /data` 并通过 `gosu` 降权运行 |
+
+### 本地构建 Docker 镜像与 Armbian / ARM64 基础支持
+
+```bash
+# 构建当前宿主机架构 Docker 镜像
+./scripts/build-docker.sh
+
+# 指定标签构建并推送 linux/amd64 + linux/arm64 多架构镜像
+./scripts/build-docker.sh -t ghcr.io/<owner>/ppgw-clash-party:latest --push
+
+# image-builder / prepare.mjs 同样已支持 --arch arm64
+./image-builder/scripts/build-local.sh --edition web --arch arm64 -f img.gz
+```

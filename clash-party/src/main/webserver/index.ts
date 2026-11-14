@@ -14,10 +14,13 @@ import {
 import {
   buildSessionSetCookie,
   createSession,
+  ensureInitialWebPasswordFromEnv,
+  getDefaultWebPort,
   getWebAuthStatus,
   isIpAllowedByAdminCidr,
   isPasswordInitialized,
   isValidSession,
+  isWebAuthDisabled,
   normalizeClientIp,
   parseSessionCookie,
   revokeSession,
@@ -67,6 +70,9 @@ function isRequestAuthenticated(
   cookieHeader: string | undefined,
   kioskHeader?: string | undefined
 ): boolean {
+  if (isWebAuthDisabled()) {
+    return true
+  }
   if (kioskHeader && kioskHeader === KIOSK_INTERNAL_TOKEN) {
     return true
   }
@@ -103,13 +109,16 @@ let activeServer: http.Server | null = null
 let activeWebPort: number | null = null
 
 export function getActiveWebServerPort(): number {
-  return activeWebPort ?? Number(process.env.PPGW_WEB_PORT || 80)
+  return activeWebPort ?? getDefaultWebPort()
 }
 
 export async function startWebServer(options: StartWebServerOptions): Promise<http.Server> {
   if (activeServer) return activeServer
 
-  const port = options.port ?? Number(process.env.PPGW_WEB_PORT || 80)
+  await ensureInitialWebPasswordFromEnv()
+
+  const isDockerMode = process.env.PPGW_DOCKER === '1'
+  const port = options.port ?? getDefaultWebPort()
   const host = options.host ?? (process.env.PPGW_WEB_HOST || '0.0.0.0')
   const moduleDir =
     typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url))
@@ -243,30 +252,32 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
   })
 
   // 4. Reverse proxy Sniffbox Telemetry (/ui, /sniffbox, /data, /upgrade/geo, /sb-web) -> loopback 127.0.0.1:17880
-  app.get('/api/sbweb/health', requireAuth, async (_req: Request, res: Response) => {
-    const health = await checkSbWebHealth()
-    res.json(health)
-  })
+  if (!isDockerMode) {
+    app.get('/api/sbweb/health', requireAuth, async (_req: Request, res: Response) => {
+      const health = await checkSbWebHealth()
+      res.json(health)
+    })
 
-  app.use(
-    ['/sb-web', '/ui', '/sniffbox', '/data', '/upgrade/geo'],
-    requireAuth,
-    (req: Request, res: Response) => {
-      proxySbWebHttp(req, res)
-    }
-  )
-
-  app.use(
-    ['/configs', '/connections', '/proxies', '/group', '/providers', '/rules'],
-    requireAuth,
-    (req: Request, res: Response, next: NextFunction) => {
-      if (req.method === 'GET' && String(req.headers.accept || '').includes('text/html')) {
-        next()
-        return
+    app.use(
+      ['/sb-web', '/ui', '/sniffbox', '/data', '/upgrade/geo'],
+      requireAuth,
+      (req: Request, res: Response) => {
+        proxySbWebHttp(req, res)
       }
-      proxySbWebHttp(req, res)
-    }
-  )
+    )
+
+    app.use(
+      ['/configs', '/connections', '/proxies', '/group', '/providers', '/rules'],
+      requireAuth,
+      (req: Request, res: Response, next: NextFunction) => {
+        if (req.method === 'GET' && String(req.headers.accept || '').includes('text/html')) {
+          next()
+          return
+        }
+        proxySbWebHttp(req, res)
+      }
+    )
+  }
 
   // 5. Built React renderer static assets + SPA fallback
   if (existsSync(rendererDir)) {
@@ -375,9 +386,10 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
       }
 
       if (
-        u.pathname.startsWith('/sb-web') ||
-        u.pathname.startsWith('/ui') ||
-        u.pathname.startsWith('/sniffbox')
+        !isDockerMode &&
+        (u.pathname.startsWith('/sb-web') ||
+          u.pathname.startsWith('/ui') ||
+          u.pathname.startsWith('/sniffbox'))
       ) {
         proxySbWebUpgrade(req, socket, head)
         return

@@ -14,6 +14,7 @@ STAMP_DIR="${CACHE_DIR}/stamps"
 OUT_DIR="${OUT_DIR:-${BUILDER_DIR}/dist}"
 VERSION="${VERSION:-0.1.0}"
 EDITION="${EDITION:-kiosk}"
+ARCH="${ARCH:-amd64}"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 
@@ -32,6 +33,7 @@ Options:
                                     web        : Pure-Node Web UI + HDMI tty1 Console TUI (no Electron/X11)
   --web, --headless               Shorthand for --edition web
   --kiosk, --hdmi                 Shorthand for --edition kiosk
+  -a, --arch <amd64|arm64>        Target CPU architecture (default: amd64)
   -f, --format, --formats <LIST>  Image format(s) to build: vhdx, qcow2, vmdk, img.gz, iso, upd, all
                                   (Default: ${FORMATS:-all})
   --iso                           Shorthand for --format iso
@@ -74,6 +76,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --kiosk|--hdmi)
       EDITION="kiosk"
+      shift
+      ;;
+    -a|--arch)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires an architecture argument (amd64 or arm64)" >&2
+        exit 1
+      fi
+      ARCH="$(tr '[:upper:]' '[:lower:]' <<<"$2")"
+      shift 2
+      ;;
+    --arch=*)
+      ARCH="$(tr '[:upper:]' '[:lower:]' <<<"${1#*=}")"
       shift
       ;;
     --iso)
@@ -124,8 +138,25 @@ if [[ "${EDITION}" != "kiosk" && "${EDITION}" != "web" ]]; then
   exit 1
 fi
 
+case "${ARCH}" in
+  amd64|x86_64|x64)
+    ARCH="amd64"
+    NPM_ARCH="x64"
+    RUST_TARGET=""
+    ;;
+  arm64|aarch64)
+    ARCH="arm64"
+    NPM_ARCH="arm64"
+    RUST_TARGET="aarch64-unknown-linux-gnu"
+    ;;
+  *)
+    echo "error: unsupported arch '${ARCH}' (supported: amd64, arm64)" >&2
+    exit 1
+    ;;
+esac
+
 mkdir -p "${STAMP_DIR}" "${OUT_DIR}"
-echo "==> Target Edition: ${EDITION}"
+echo "==> Target Edition: ${EDITION} (Arch: ${ARCH})"
 
 compute_tree_hash() {
   (
@@ -149,15 +180,15 @@ if ! docker image inspect ppgw-appliance-builder >/dev/null 2>&1 \
 fi
 
 # 2. Incremental Rust build (sniffbox & sb-agent)
-RUST_HASH="$(compute_tree_hash sniffbox/Cargo.toml sniffbox/Cargo.lock sniffbox/build.sh sniffbox/crates)"
+RUST_HASH="$(printf '%s\n' "${ARCH}" && compute_tree_hash sniffbox/Cargo.toml sniffbox/Cargo.lock sniffbox/build.sh sniffbox/crates)"
 if [[ "${FORCE_REBUILD}" -eq 0 \
   && -x "${REPO_ROOT}/sniffbox/target/release/sniffbox" \
   && -x "${REPO_ROOT}/sniffbox/target/release/sb-agent" \
-  && -f "${STAMP_DIR}/rust.sha256" \
-  && "$(cat "${STAMP_DIR}/rust.sha256")" == "${RUST_HASH}" ]]; then
+  && -f "${STAMP_DIR}/rust-${ARCH}.sha256" \
+  && "$(cat "${STAMP_DIR}/rust-${ARCH}.sha256")" == "${RUST_HASH}" ]]; then
   echo "==> [Rust] Unchanged (${RUST_HASH:0:12}), skipping sniffbox & sb-agent compile."
 else
-  echo "==> [Rust] Building sniffbox & sb-agent (incremental cache enabled)..."
+  echo "==> [Rust] Building sniffbox & sb-agent for ${ARCH} (incremental cache enabled)..."
   if ! docker image inspect ppgw-rust-builder >/dev/null 2>&1; then
     docker build -t ppgw-rust-builder - <<'EOF'
 FROM rust:1-bookworm
@@ -174,6 +205,8 @@ EOF
     -v ppgw-cargo-git:/usr/local/cargo/git \
     -v ppgw-cargo-target:/cargo-target \
     -e CARGO_TARGET_DIR=/cargo-target \
+    -e ARCH="${ARCH}" \
+    -e RUST_TARGET="${RUST_TARGET}" \
     -e FAST_MODE="${FAST_MODE}" \
     -e RUN_TESTS="${RUN_TESTS}" \
     -e HOST_UID="${HOST_UID}" \
@@ -189,20 +222,36 @@ EOF
       if [[ "${RUN_TESTS}" == "1" ]]; then
         cargo test -p sb-dns -p sb-ppgw -p sb-web -p sb-agent
       fi
-      cargo build --release --bin sniffbox --bin sb-agent
+      TARGET_ARGS=()
+      OUT_SUBDIR="release"
+      if [[ -n "${RUST_TARGET}" && "${RUST_TARGET}" != "x86_64-unknown-linux-gnu" ]]; then
+        rustup target add "${RUST_TARGET}"
+        if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-gnu" ]] && ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+          apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross
+        fi
+        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+        export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+        TARGET_ARGS=(--target "${RUST_TARGET}")
+        OUT_SUBDIR="${RUST_TARGET}/release"
+      fi
+      cargo build --release "${TARGET_ARGS[@]}" --bin sniffbox --bin sb-agent
       mkdir -p /workspace/sniffbox/target/release
-      cp -f /cargo-target/release/sniffbox /workspace/sniffbox/target/release/sniffbox
-      cp -f /cargo-target/release/sb-agent /workspace/sniffbox/target/release/sb-agent
-      strip /workspace/sniffbox/target/release/sniffbox /workspace/sniffbox/target/release/sb-agent
+      cp -f "/cargo-target/${OUT_SUBDIR}/sniffbox" /workspace/sniffbox/target/release/sniffbox
+      cp -f "/cargo-target/${OUT_SUBDIR}/sb-agent" /workspace/sniffbox/target/release/sb-agent
+      if [[ -z "${RUST_TARGET}" ]]; then
+        strip /workspace/sniffbox/target/release/sniffbox /workspace/sniffbox/target/release/sb-agent
+      elif command -v aarch64-linux-gnu-strip >/dev/null 2>&1; then
+        aarch64-linux-gnu-strip /workspace/sniffbox/target/release/sniffbox /workspace/sniffbox/target/release/sb-agent
+      fi
       chmod 0755 /workspace/sniffbox/target/release/sniffbox /workspace/sniffbox/target/release/sb-agent
       chown -R "${HOST_UID}:${HOST_GID}" /workspace/sniffbox/target
     '
-  echo "${RUST_HASH}" > "${STAMP_DIR}/rust.sha256"
+  echo "${RUST_HASH}" > "${STAMP_DIR}/rust-${ARCH}.sha256"
 fi
 
-# 3. Incremental Clash Party Linux x64 build (kiosk Electron bundle OR web pure-Node bundle)
+# 3. Incremental Clash Party Linux build (kiosk Electron bundle OR web pure-Node bundle)
 CLASH_DEPS_HASH="$(compute_tree_hash clash-party/package.json clash-party/pnpm-lock.yaml)"
-CLASH_HASH="$(compute_tree_hash \
+CLASH_HASH="$(printf '%s\n' "${ARCH}" && compute_tree_hash \
   clash-party/package.json \
   clash-party/pnpm-lock.yaml \
   clash-party/electron.vite.config.ts \
@@ -214,11 +263,11 @@ if [[ "${EDITION}" == "web" ]]; then
   if [[ "${FORCE_REBUILD}" -eq 0 \
     && -x "${REPO_ROOT}/clash-party/dist/linux-web/node" \
     && -f "${REPO_ROOT}/clash-party/dist/linux-web/out/main/headless-server.cjs" \
-    && -f "${STAMP_DIR}/clash-web.sha256" \
-    && "$(cat "${STAMP_DIR}/clash-web.sha256")" == "${CLASH_HASH}" ]]; then
+    && -f "${STAMP_DIR}/clash-web-${ARCH}.sha256" \
+    && "$(cat "${STAMP_DIR}/clash-web-${ARCH}.sha256")" == "${CLASH_HASH}" ]]; then
     echo "==> [Clash Party Web] Unchanged (${CLASH_HASH:0:12}), skipping pure-Node Web bundle."
   else
-    echo "==> [Clash Party Web] Building pure-Node Web Gateway bundle (no Electron/Chromium)..."
+    echo "==> [Clash Party Web] Building pure-Node Web Gateway bundle (${ARCH}, no Electron/Chromium)..."
     PREV_DEPS_HASH=""
     [[ -f "${STAMP_DIR}/clash-deps.sha256" ]] && PREV_DEPS_HASH="$(cat "${STAMP_DIR}/clash-deps.sha256")"
 
@@ -226,8 +275,9 @@ if [[ "${EDITION}" == "web" ]]; then
       -v "${REPO_ROOT}:/workspace" \
       -v ppgw-pnpm-store:/pnpm-store \
       -v ppgw-electron-cache:/root/.cache \
-      -e npm_config_arch=x64 \
-      -e npm_config_target_arch=x64 \
+      -e npm_config_arch="${NPM_ARCH}" \
+      -e npm_config_target_arch="${NPM_ARCH}" \
+      -e NPM_ARCH="${NPM_ARCH}" \
       -e FAST_MODE="${FAST_MODE}" \
       -e CLASH_DEPS_HASH="${CLASH_DEPS_HASH}" \
       -e PREV_DEPS_HASH="${PREV_DEPS_HASH}" \
@@ -245,7 +295,7 @@ if [[ "${EDITION}" == "web" ]]; then
         fi
 
         if [[ ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
-          node scripts/prepare.mjs --x64
+          node scripts/prepare.mjs "--${NPM_ARCH}"
         fi
 
         if [[ "${FAST_MODE}" != "1" ]]; then
@@ -269,16 +319,16 @@ if [[ "${EDITION}" == "web" ]]; then
         chown -R "${HOST_UID}:${HOST_GID}" node_modules extra out dist 2>/dev/null || true
       '
     echo "${CLASH_DEPS_HASH}" > "${STAMP_DIR}/clash-deps.sha256"
-    echo "${CLASH_HASH}" > "${STAMP_DIR}/clash-web.sha256"
+    echo "${CLASH_HASH}" > "${STAMP_DIR}/clash-web-${ARCH}.sha256"
   fi
 else
   if [[ "${FORCE_REBUILD}" -eq 0 \
     && -x "${REPO_ROOT}/clash-party/dist/linux-unpacked/mihomo-party" \
-    && -f "${STAMP_DIR}/clash.sha256" \
-    && "$(cat "${STAMP_DIR}/clash.sha256")" == "${CLASH_HASH}" ]]; then
+    && -f "${STAMP_DIR}/clash-${ARCH}.sha256" \
+    && "$(cat "${STAMP_DIR}/clash-${ARCH}.sha256")" == "${CLASH_HASH}" ]]; then
     echo "==> [Clash Party Kiosk] Unchanged (${CLASH_HASH:0:12}), skipping Electron bundle."
   else
-    echo "==> [Clash Party Kiosk] Building Linux x64 Electron app bundle (incremental cache enabled)..."
+    echo "==> [Clash Party Kiosk] Building Linux ${ARCH} Electron app bundle (incremental cache enabled)..."
     PREV_DEPS_HASH=""
     [[ -f "${STAMP_DIR}/clash-deps.sha256" ]] && PREV_DEPS_HASH="$(cat "${STAMP_DIR}/clash-deps.sha256")"
 
@@ -286,8 +336,9 @@ else
       -v "${REPO_ROOT}:/workspace" \
       -v ppgw-pnpm-store:/pnpm-store \
       -v ppgw-electron-cache:/root/.cache \
-      -e npm_config_arch=x64 \
-      -e npm_config_target_arch=x64 \
+      -e npm_config_arch="${NPM_ARCH}" \
+      -e npm_config_target_arch="${NPM_ARCH}" \
+      -e NPM_ARCH="${NPM_ARCH}" \
       -e FAST_MODE="${FAST_MODE}" \
       -e CLASH_DEPS_HASH="${CLASH_DEPS_HASH}" \
       -e PREV_DEPS_HASH="${PREV_DEPS_HASH}" \
@@ -308,7 +359,7 @@ else
         fi
 
         if [[ ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
-          node scripts/prepare.mjs --x64
+          node scripts/prepare.mjs "--${NPM_ARCH}"
         fi
 
         if [[ "${FAST_MODE}" != "1" ]]; then
@@ -316,30 +367,30 @@ else
         fi
 
         npx electron-vite build
-        npx electron-builder --linux dir --x64 --publish never -c.npmRebuild=false
+        npx electron-builder --linux dir "--${NPM_ARCH}" --publish never -c.npmRebuild=false
         chmod +x dist/linux-unpacked/mihomo-party dist/linux-unpacked/clash-party 2>/dev/null || true
         chmod +x dist/linux-unpacked/resources/sidecar/mihomo* 2>/dev/null || true
         chown -R "${HOST_UID}:${HOST_GID}" node_modules extra out dist 2>/dev/null || true
       '
     echo "${CLASH_DEPS_HASH}" > "${STAMP_DIR}/clash-deps.sha256"
-    echo "${CLASH_HASH}" > "${STAMP_DIR}/clash.sha256"
+    echo "${CLASH_HASH}" > "${STAMP_DIR}/clash-${ARCH}.sha256"
   fi
 fi
 
 # 4. Incremental Rootfs SquashFS + Multi/Single Format Disk Packaging
 OVERLAY_HASH="$(compute_tree_hash sniffbox/webroot image-builder/overlay image-builder/scripts/build-rootfs.sh)"
-ROOTFS_COMBINED_HASH="$(printf '%s\n%s\n%s\n%s\n' "${EDITION}" "${RUST_HASH}" "${CLASH_HASH}" "${OVERLAY_HASH}" | sha256sum | awk '{print $1}')"
+ROOTFS_COMBINED_HASH="$(printf '%s\n%s\n%s\n%s\n%s\n' "${EDITION}" "${ARCH}" "${RUST_HASH}" "${CLASH_HASH}" "${OVERLAY_HASH}" | sha256sum | awk '{print $1}')"
 
 if [[ "${EDITION}" == "web" ]]; then
   SQFS_FILE="${OUT_DIR}/rootfs-web.squashfs"
   VMLINUZ_FILE="${OUT_DIR}/vmlinuz-web"
   INITRD_FILE="${OUT_DIR}/initrd-web.img"
-  ROOTFS_STAMP="${STAMP_DIR}/rootfs-web.sha256"
+  ROOTFS_STAMP="${STAMP_DIR}/rootfs-web-${ARCH}.sha256"
 else
   SQFS_FILE="${OUT_DIR}/rootfs.squashfs"
   VMLINUZ_FILE="${OUT_DIR}/vmlinuz"
   INITRD_FILE="${OUT_DIR}/initrd.img"
-  ROOTFS_STAMP="${STAMP_DIR}/rootfs.sha256"
+  ROOTFS_STAMP="${STAMP_DIR}/rootfs-${ARCH}.sha256"
 fi
 
 SKIP_ROOTFS=0
@@ -361,6 +412,7 @@ docker run --rm --privileged \
   -v "${REPO_ROOT}:/workspace" \
   -e VERSION="${VERSION}" \
   -e EDITION="${EDITION}" \
+  -e ARCH="${ARCH}" \
   -e FORMATS="${FORMATS:-all}" \
   -e FAST_MODE="${FAST_MODE}" \
   -e WORK_DIR=/tmp/ppgw-rootfs-work \
@@ -373,7 +425,7 @@ docker run --rm --privileged \
   ppgw-appliance-builder \
   /bin/bash -euc '
     if [[ "${SKIP_ROOTFS}" != "1" ]]; then
-      ./image-builder/scripts/build-rootfs.sh --edition "${EDITION}"
+      ./image-builder/scripts/build-rootfs.sh --edition "${EDITION}" --arch "${ARCH}"
     fi
     ./image-builder/scripts/build-images.sh --edition "${EDITION}" "$@"
     chown -R "${HOST_UID}:${HOST_GID}" /workspace/image-builder/dist /workspace/image-builder/.cache 2>/dev/null || true

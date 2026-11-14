@@ -328,7 +328,9 @@ app
     })
 
     registerIpcMainHandlers()
-    const desiredWebPort = Number(process.env.PPGW_WEB_PORT || 80)
+    const desiredWebPort = Number(
+      process.env.PPGW_WEB_PORT || (process.env.PPGW_DOCKER === '1' ? 8080 : 80)
+    )
     void (async () => {
       const candidates = [desiredWebPort, desiredWebPort, desiredWebPort, 18080, 0]
       for (let i = 0; i < candidates.length; i++) {
@@ -415,10 +417,10 @@ app
               ),
               ...(process.platform !== 'linux'
                 ? [
-                    checkAdminRestartForTun().catch((e) =>
-                      mainLogger.warn('Failed admin-restart-for-tun follow-up', e)
-                    )
-                  ]
+                  checkAdminRestartForTun().catch((e) =>
+                    mainLogger.warn('Failed admin-restart-for-tun follow-up', e)
+                  )
+                ]
                 : [])
             ])
           })

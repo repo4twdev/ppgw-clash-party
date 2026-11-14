@@ -39,7 +39,12 @@ import {
   ptyStart,
   ptyWrite
 } from '@renderer/utils/ipc'
-import { isBrowserMode } from '@renderer/utils/webIpc'
+import {
+  getWebPortRuntime,
+  isBrowserMode,
+  isDockerRuntime,
+  isWebAuthDisabledRuntime
+} from '@renderer/utils/webIpc'
 import type { ISystemStatus } from '../../../shared/gateway'
 
 type TermStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
@@ -113,7 +118,7 @@ const AppliancePage: React.FC = () => {
     const timer = window.setInterval(() => {
       void gatewayGetStatus()
         .then((st) => setStatus(st))
-        .catch(() => {})
+        .catch(() => { })
     }, 5000)
     return () => window.clearInterval(timer)
   }, [refreshStatus])
@@ -162,7 +167,7 @@ const AppliancePage: React.FC = () => {
         offOut()
         offExit()
         termSendRef.current = null
-        void ptyClose(sessionId).catch(() => {})
+        void ptyClose(sessionId).catch(() => { })
       }
 
       try {
@@ -172,7 +177,7 @@ const AppliancePage: React.FC = () => {
           return
         }
         termSendRef.current = (input: string) => {
-          void ptyWrite(sessionId, input).catch(() => {})
+          void ptyWrite(sessionId, input).catch(() => { })
         }
         setTermStatus('connected')
         appendOutput('[已连接本地网关终端]\n')
@@ -329,7 +334,7 @@ const AppliancePage: React.FC = () => {
   }
 
   const handleLogoutWeb = async (): Promise<void> => {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => { })
     window.dispatchEvent(new CustomEvent('ppgw-web-unauthenticated'))
   }
 
@@ -432,15 +437,37 @@ const AppliancePage: React.FC = () => {
     }
   }
 
+  const dockerMode = Boolean(status?.docker_mode || isDockerRuntime())
+  const authDisabled = isWebAuthDisabledRuntime()
+  const webPort = getWebPortRuntime()
+  const termQuickCmds = dockerMode
+    ? [
+      { label: '监听端口状态', cmd: 'ss -tunlp 2>/dev/null || netstat -tunlp\n' },
+      {
+        label: '测试 SOCKS5 (:7890)',
+        cmd: 'curl -sv --socks5-hostname 127.0.0.1:7890 http://cp.cloudflare.com/generate_204\n'
+      },
+      { label: '容器网络与 DNS', cmd: 'ip -br addr; cat /etc/resolv.conf\n' },
+      { label: '查看 /data 磁盘用量', cmd: 'ls -lh /data; df -h /data\n' }
+    ]
+    : [
+      { label: '查看网卡与 IP', cmd: 'ip -br addr\n' },
+      { label: '查看 nftables 规则表', cmd: 'nft list table ip ppgw\n' },
+      { label: '查看策略路由', cmd: 'ip rule show; ip route show table 100\n' },
+      { label: '监听端口状态', cmd: 'ss -tunlp\n' }
+    ]
+
   return (
     <BasePage
-      title="固件维护、安全与系统终端"
+      title={dockerMode ? '安全控制、容器终端与数据备份' : '固件维护、安全与系统终端'}
       header={
         <div className="flex items-center gap-2 app-nodrag">
           <Chip size="sm" variant="flat" color="primary">
-            固件版本 {status?.version || '0.1.0'} · Kernel {status?.kernel || 'Debian 12'}
+            {dockerMode
+              ? `Docker 代理版 ${status?.version || '0.1.0'} · ${status?.kernel || 'Linux'}`
+              : `固件版本 ${status?.version || '0.1.0'} · Kernel ${status?.kernel || 'Debian 12'}`}
           </Chip>
-          {isBrowserMode && (
+          {isBrowserMode && !authDisabled && (
             <Button
               size="sm"
               color="danger"
@@ -455,7 +482,13 @@ const AppliancePage: React.FC = () => {
       }
     >
       {/* 1. Web UI Auth & ACL */}
-      <SettingCard title="一、:80 Web 控制台密码与管理网段白名单">
+      <SettingCard title={`一、:${webPort} Web 控制台密码与管理网段白名单`}>
+        {authDisabled && (
+          <div className="mb-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-600 dark:text-warning-400">
+            当前容器已通过环境变量 <code>PPGW_DISABLE_AUTH</code> 禁用 Web
+            登录鉴权。若需重新启用密码保护，请移除该环境变量并重建容器。
+          </div>
+        )}
         <SettingItem title="管理界面允许访问的源 IP 网段 (admin_cidr，留空允许局域网全网段)" divider>
           <div className="flex items-center gap-2">
             <Input
@@ -501,55 +534,57 @@ const AppliancePage: React.FC = () => {
         </div>
       </SettingCard>
 
-      {/* 2. SSH Service & Keys */}
-      <SettingCard title="二、SSH 远程调试服务 (默认关闭提升安全性)">
-        <SettingItem
-          title={
-            <span className="flex items-center gap-2">
-              启用 OpenSSH Server (:22)
-              <Chip
-                size="sm"
-                color={status?.services.ssh_running ? 'success' : 'default'}
-                variant="flat"
-              >
-                {status?.services.ssh_running ? '运行中' : '已停止'}
-              </Chip>
+      {/* 2. SSH Service & Keys (Appliance only) */}
+      {!dockerMode && (
+        <SettingCard title="二、SSH 远程调试服务 (默认关闭提升安全性)">
+          <SettingItem
+            title={
+              <span className="flex items-center gap-2">
+                启用 OpenSSH Server (:22)
+                <Chip
+                  size="sm"
+                  color={status?.services.ssh_running ? 'success' : 'default'}
+                  variant="flat"
+                >
+                  {status?.services.ssh_running ? '运行中' : '已停止'}
+                </Chip>
+              </span>
+            }
+            divider
+          >
+            <Switch size="sm" isSelected={sshEnabled} onValueChange={setSshEnabled} />
+          </SettingItem>
+
+          <SettingItem title="重设系统 root 登录密码 (留空保持不变)" divider>
+            <Input
+              size="sm"
+              type="password"
+              className="w-64"
+              placeholder="留空不修改密码"
+              value={sshRootPwd}
+              onValueChange={setSshRootPwd}
+            />
+          </SettingItem>
+
+          <div className="flex flex-col gap-2">
+            <span className="text-sm font-medium">
+              SSH 公钥 (<code>/root/.ssh/authorized_keys</code>，留空不覆盖)
             </span>
-          }
-          divider
-        >
-          <Switch size="sm" isSelected={sshEnabled} onValueChange={setSshEnabled} />
-        </SettingItem>
-
-        <SettingItem title="重设系统 root 登录密码 (留空保持不变)" divider>
-          <Input
-            size="sm"
-            type="password"
-            className="w-64"
-            placeholder="留空不修改密码"
-            value={sshRootPwd}
-            onValueChange={setSshRootPwd}
-          />
-        </SettingItem>
-
-        <div className="flex flex-col gap-2">
-          <span className="text-sm font-medium">
-            SSH 公钥 (<code>/root/.ssh/authorized_keys</code>，留空不覆盖)
-          </span>
-          <Textarea
-            minRows={2}
-            maxRows={4}
-            placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."
-            value={sshAuthKeys}
-            onValueChange={setSshAuthKeys}
-          />
-          <div className="flex justify-end">
-            <Button size="sm" color="primary" isLoading={savingSsh} onPress={handleApplySsh}>
-              保存并应用 SSH 设置
-            </Button>
+            <Textarea
+              minRows={2}
+              maxRows={4}
+              placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."
+              value={sshAuthKeys}
+              onValueChange={setSshAuthKeys}
+            />
+            <div className="flex justify-end">
+              <Button size="sm" color="primary" isLoading={savingSsh} onPress={handleApplySsh}>
+                保存并应用 SSH 设置
+              </Button>
+            </div>
           </div>
-        </div>
-      </SettingCard>
+        </SettingCard>
+      )}
 
       {/* 3. Embedded Interactive Web Terminal */}
       <Card className="m-2">
@@ -557,7 +592,11 @@ const AppliancePage: React.FC = () => {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <IoTerminalOutline className="text-primary text-xl" />
-              <span className="text-sm font-bold">三、内置网关交互式终端 (Web PTY Shell)</span>
+              <span className="text-sm font-bold">
+                {dockerMode
+                  ? '二、内置容器交互式终端 (Web PTY Shell)'
+                  : '三、内置网关交互式终端 (Web PTY Shell)'}
+              </span>
               {termOpen && (
                 <Chip
                   size="sm"
@@ -607,12 +646,7 @@ const AppliancePage: React.FC = () => {
           {termOpen && (
             <>
               <div className="flex flex-wrap gap-1.5">
-                {[
-                  { label: '查看网卡与 IP', cmd: 'ip -br addr\n' },
-                  { label: '查看 nftables 规则表', cmd: 'nft list table ip ppgw\n' },
-                  { label: '查看策略路由', cmd: 'ip rule show; ip route show table 100\n' },
-                  { label: '监听端口状态', cmd: 'ss -tunlp\n' }
-                ].map((item) => (
+                {termQuickCmds.map((item) => (
                   <Button
                     key={item.label}
                     size="sm"
@@ -675,11 +709,21 @@ const AppliancePage: React.FC = () => {
       {/* 4. Full Backup & .upd Lossless Firmware Upgrade */}
       <Card className="m-2">
         <CardBody className="gap-3">
-          <h3 className="text-sm font-bold">四、一键全量备份恢复 & .upd 固件无损升级</h3>
+          <h3 className="text-sm font-bold">
+            {dockerMode
+              ? '三、全量数据备份恢复 & 容器重置'
+              : '四、一键全量备份恢复 & .upd 固件无损升级'}
+          </h3>
           <p className="text-xs text-foreground-500">
-            全量备份包含 Mihomo 订阅节点、覆写规则、网关 <code>ppgw.ini</code>、物理网口与静态 IP
-            配置。<code>.upd</code> 固件升级采用 SquashFS 原子只读替换技术，升级底层内核/Sniffbox/Clash
-            Party 时 100% 保留您的全部数据。
+            {dockerMode
+              ? '全量备份包含 Mihomo 订阅节点、覆写规则、代理配置以及 Web 管理密码与 ACL（打包自 /data 持久化卷），可用于容器迁移或灾备恢复。'
+              : (
+                <>
+                  全量备份包含 Mihomo 订阅节点、覆写规则、网关 <code>ppgw.ini</code>、物理网口与静态 IP
+                  配置。<code>.upd</code> 固件升级采用 SquashFS 原子只读替换技术，升级底层内核/Sniffbox/Clash
+                  Party 时 100% 保留您的全部数据。
+                </>
+              )}
           </p>
 
           <input
@@ -692,16 +736,18 @@ const AppliancePage: React.FC = () => {
               if (file) void handleImportBackupFile(file)
             }}
           />
-          <input
-            ref={updInputRef}
-            type="file"
-            accept=".upd,application/octet-stream"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0]
-              if (file) void handleUploadUpdFirmware(file)
-            }}
-          />
+          {!dockerMode && (
+            <input
+              ref={updInputRef}
+              type="file"
+              accept=".upd,application/octet-stream"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0]
+                if (file) void handleUploadUpdFirmware(file)
+              }}
+            />
+          )}
 
           <div className="flex flex-wrap items-center gap-2.5">
             <Button
@@ -724,15 +770,17 @@ const AppliancePage: React.FC = () => {
               上传并恢复全量备份
             </Button>
 
-            <Button
-              size="sm"
-              color="secondary"
-              isLoading={uploadingUpd}
-              onPress={() => updInputRef.current?.click()}
-              startContent={<IoRocketOutline className="text-base" />}
-            >
-              上传 .upd 固件无损升级包
-            </Button>
+            {!dockerMode && (
+              <Button
+                size="sm"
+                color="secondary"
+                isLoading={uploadingUpd}
+                onPress={() => updInputRef.current?.click()}
+                startContent={<IoRocketOutline className="text-base" />}
+              >
+                上传 .upd 固件无损升级包
+              </Button>
+            )}
 
             <Divider orientation="vertical" className="h-6 mx-1 hidden sm:block" />
 
@@ -743,7 +791,7 @@ const AppliancePage: React.FC = () => {
               onPress={() => setFactoryModalOpen(true)}
               startContent={<IoTrashBinOutline className="text-base" />}
             >
-              恢复出厂设置
+              {dockerMode ? '清空数据并重置' : '恢复出厂设置'}
             </Button>
           </div>
         </CardBody>
@@ -753,11 +801,14 @@ const AppliancePage: React.FC = () => {
         <ModalContent>
           {(onClose) => (
             <>
-              <ModalHeader className="text-danger">确认恢复出厂设置？</ModalHeader>
+              <ModalHeader className="text-danger">
+                {dockerMode ? '确认清空 /data 并恢复默认设置？' : '确认恢复出厂设置？'}
+              </ModalHeader>
               <ModalBody>
                 <p className="text-sm text-foreground-600">
-                  恢复出厂设置将在下次启动时自动清空 OverlayFS 数据读写层（包括所有导入的机场订阅、Web
-                  密码、固定 IP 与自定义规则），网关将回到初始首次开机 DHCP 状态。建议操作前先导出全量备份。
+                  {dockerMode
+                    ? '该操作会清空容器 /data 目录下的订阅节点、Web 密码、ACL 与自定义规则，并重新初始化默认 SOCKS/HTTP (:7890) 代理配置，建议操作前先导出全量备份。'
+                    : '恢复出厂设置将在下次启动时自动清空 OverlayFS 数据读写层（包括所有导入的机场订阅、Web 密码、固定 IP 与自定义规则），网关将回到初始首次开机 DHCP 状态。建议操作前先导出全量备份。'}
                 </p>
               </ModalBody>
               <ModalFooter>
@@ -765,7 +816,7 @@ const AppliancePage: React.FC = () => {
                   取消
                 </Button>
                 <Button color="danger" onPress={handleFactoryReset}>
-                  确认标记恢复出厂
+                  {dockerMode ? '确认清空并重置' : '确认标记恢复出厂'}
                 </Button>
               </ModalFooter>
             </>

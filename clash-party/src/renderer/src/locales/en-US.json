@@ -378,6 +378,7 @@
   "sider.cards.sysnet": "NICs & IP",
   "sider.cards.sbweb": "Telemetry",
   "sider.cards.appliance": "Appliance",
+  "sider.cards.applianceDocker": "Security & Shell",
   "network.title": "Network Info",
   "network.ipCard.title": "Current IP",
   "network.ipAddress": "IP Address",

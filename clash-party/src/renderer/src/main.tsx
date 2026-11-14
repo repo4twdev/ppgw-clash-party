@@ -29,10 +29,6 @@ import './i18n'
 
 let F12Count = 0
 
-if (!window.location.hash) {
-  window.history.replaceState(null, '', '#/gateway')
-}
-
 const AuthenticatedShell: React.FC = () => (
   <HashRouter>
     <AppConfigProvider>
@@ -64,6 +60,15 @@ const WebRootGate: React.FC = () => {
     try {
       const st = await fetchWebAuthStatus()
       setAuthStatus(st)
+      const currentHash = window.location.hash
+      const isHiddenDockerHash =
+        Boolean(st.dockerMode) &&
+        (currentHash.startsWith('#/gateway') ||
+          currentHash.startsWith('#/sysnet') ||
+          currentHash.startsWith('#/sbweb'))
+      if (!currentHash || currentHash === '#/' || isHiddenDockerHash) {
+        window.history.replaceState(null, '', st.dockerMode ? '#/proxies' : '#/gateway')
+      }
       if (st.authenticated) {
         connectWebIpcSocket()
         await init()
@@ -127,6 +132,9 @@ function mountRenderer(content: React.ReactNode): void {
 if (isBrowserMode) {
   mountRenderer(<WebRootGate />)
 } else {
+  if (!window.location.hash) {
+    window.history.replaceState(null, '', '#/gateway')
+  }
   init().then(() => {
     document.addEventListener('keydown', (e) => {
       if (platform !== 'darwin' && e.ctrlKey && e.key === 'q') {

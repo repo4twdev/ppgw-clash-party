@@ -1,6 +1,14 @@
 import { DEFAULT_SIDER_ORDER } from '../../../shared/appConfig'
+import { isDockerRuntime } from './webIpc'
 
 export const SIDER_CARD_KEYS: SiderCardKey[] = DEFAULT_SIDER_ORDER
+
+const DOCKER_HIDDEN_SIDER_KEYS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb'])
+
+export function getActiveSiderKeys(): SiderCardKey[] {
+  if (!isDockerRuntime()) return SIDER_CARD_KEYS
+  return SIDER_CARD_KEYS.filter((key) => !DOCKER_HIDDEN_SIDER_KEYS.has(key))
+}
 
 export const SIDER_CARD_ROUTES: Record<SiderCardKey, string> = {
   gateway: '/gateway',
@@ -24,20 +32,22 @@ export const SIDER_CARD_ROUTES: Record<SiderCardKey, string> = {
 }
 
 export function mergeSiderOrder(saved: string[] = []): SiderCardKey[] {
+  const activeKeys = getActiveSiderKeys()
   const valid = saved.filter((key): key is SiderCardKey =>
-    SIDER_CARD_KEYS.includes(key as SiderCardKey)
+    activeKeys.includes(key as SiderCardKey)
   )
-  const missing = SIDER_CARD_KEYS.filter((key) => !valid.includes(key))
+  const missing = activeKeys.filter((key) => !valid.includes(key))
   return [...valid, ...missing]
 }
 
 export function getSiderCardRoute(card?: string): string {
-  if (!card || !SIDER_CARD_KEYS.includes(card as SiderCardKey)) {
+  const activeKeys = getActiveSiderKeys()
+  if (!card || !activeKeys.includes(card as SiderCardKey)) {
     return SIDER_CARD_ROUTES.proxy
   }
   return SIDER_CARD_ROUTES[card as SiderCardKey]
 }
 
 export function getSiderCardByPath(pathname: string): SiderCardKey | undefined {
-  return SIDER_CARD_KEYS.find((key) => SIDER_CARD_ROUTES[key] === pathname)
+  return getActiveSiderKeys().find((key) => SIDER_CARD_ROUTES[key] === pathname)
 }

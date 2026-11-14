@@ -1,0 +1,27 @@
+services:
+  ppgw-proxy:
+    # Builds locally from source; replace with your published ghcr.io image if pulling prebuilt releases.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ppgw-clash-party:latest
+    container_name: ppgw-clash-party
+    restart: unless-stopped
+    # Unprivileged SOCKS5/HTTP proxy mode: neither `privileged: true` nor `CAP_NET_ADMIN` is required.
+    ports:
+      - "8081:8080/tcp" # Web Console (:8080)
+      - "7890:7890/tcp" # Mixed SOCKS5 + HTTP Proxy (TCP)
+      - "7890:7890/udp" # Mixed SOCKS5 UDP Associate
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      - PPGW_WEB_PORT=8080
+      # Optional: pre-seed Web Console admin password when initializing an empty /data volume
+      # - PPGW_WEB_PASSWORD=change-me
+      # Optional: disable Web authentication completely (only use on trusted internal networks)
+      # - PPGW_DISABLE_AUTH=1
+      # Optional: drop privileges cleanly to host UID/GID
+      # - PUID=1000
+      # - PGID=1000
+

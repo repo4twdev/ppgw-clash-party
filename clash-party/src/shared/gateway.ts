@@ -83,6 +83,7 @@ export interface ISystemStatus {
   gateway: IGatewayConfig
   network: INetworkConfig
   dry_run: boolean
+  docker_mode?: boolean
 }
 
 export interface ISshRequest {
@@ -102,6 +103,9 @@ export interface IWebAuthStatus {
   authenticated: boolean
   adminCidr: string
   clientIp?: string
+  dockerMode?: boolean
+  authDisabled?: boolean
+  webPort?: number
 }
 
 export const DEFAULT_GATEWAY_CONFIG: IGatewayConfig = {

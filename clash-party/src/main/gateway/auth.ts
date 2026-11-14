@@ -32,6 +32,33 @@ export function isPasswordInitialized(cfg: IGatewayConfig): boolean {
   return Boolean(cfg.clash_web_password_hash && cfg.clash_web_password_hash.trim().length > 0)
 }
 
+export function isWebAuthDisabled(): boolean {
+  const raw = (process.env.PPGW_DISABLE_AUTH || '').trim().toLowerCase()
+  return raw === '1' || raw === 'true'
+}
+
+export function getDefaultWebPort(): number {
+  const fallbackPort = process.env.PPGW_DOCKER === '1' ? 8080 : 80
+  const raw = Number(process.env.PPGW_WEB_PORT || fallbackPort)
+  return Number.isInteger(raw) && raw > 0 && raw <= 65535 ? raw : fallbackPort
+}
+
+export async function ensureInitialWebPasswordFromEnv(): Promise<void> {
+  const envPwd = (process.env.PPGW_WEB_PASSWORD || '').trim()
+  if (!envPwd) return
+  if (envPwd.length < 4) {
+    process.stderr.write(
+      '[ppgw-auth] PPGW_WEB_PASSWORD ignored because it must be at least 4 characters\n'
+    )
+    return
+  }
+  const cfg = await agentGetGatewayConfig()
+  if (!isPasswordInitialized(cfg)) {
+    cfg.clash_web_password_hash = hashPassword(envPwd)
+    await agentApplyGatewayConfig(cfg)
+  }
+}
+
 export function createSession(): string {
   pruneExpiredSessions()
   const token = crypto.randomBytes(32).toString('hex')
@@ -144,13 +171,30 @@ export async function getWebAuthStatus(
   rawClientIp?: string
 ): Promise<IWebAuthStatus> {
   const cfg = await agentGetGatewayConfig()
+  const dockerMode = process.env.PPGW_DOCKER === '1'
+  const authDisabled = isWebAuthDisabled()
+  const webPort = getDefaultWebPort()
+  if (authDisabled) {
+    return {
+      initialized: true,
+      authenticated: true,
+      adminCidr: cfg.admin_cidr || '',
+      clientIp: normalizeClientIp(rawClientIp),
+      dockerMode,
+      authDisabled: true,
+      webPort
+    }
+  }
   const initialized = isPasswordInitialized(cfg)
   const token = parseSessionCookie(cookieHeader)
   return {
     initialized,
     authenticated: initialized && isValidSession(token),
     adminCidr: cfg.admin_cidr || '',
-    clientIp: normalizeClientIp(rawClientIp)
+    clientIp: normalizeClientIp(rawClientIp),
+    dockerMode,
+    authDisabled: false,
+    webPort
   }
 }
 

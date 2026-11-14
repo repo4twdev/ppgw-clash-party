@@ -303,7 +303,7 @@ async function cleanup(): Promise<void> {
   const cacheExtensions = ['.exe', '.pkg', '.7z']
   const cacheCleanup = dataFiles
     .filter((file) => cacheExtensions.some((ext) => file.endsWith(ext)))
-    .map((file) => rm(path.join(dataDir(), file)).catch(() => {}))
+    .map((file) => rm(path.join(dataDir(), file)).catch(() => { }))
 
   // 清理过期日志
   const { maxLogDays = 7 } = await getAppConfig()
@@ -317,20 +317,33 @@ async function cleanup(): Promise<void> {
       const date = new Date(match[0])
       return !isNaN(date.getTime()) && Date.now() - date.getTime() > maxAge
     })
-    .map((log) => rm(path.join(logDir(), log)).catch(() => {}))
+    .map((log) => rm(path.join(logDir(), log)).catch(() => { }))
 
   await Promise.all([...cacheCleanup, ...logCleanup])
 }
 
-// 迁移：从侧边栏移除已废弃的 substore
+// 迁移：从侧边栏移除已废弃的 substore，Docker 模式隐藏透明网关与网卡相关入口
 async function migrateSiderOrder(): Promise<void> {
   const { siderOrder = [], lastSelectedSiderCard } = await getAppConfig()
   const patch: Partial<IAppConfig> = {}
-  if (siderOrder.includes('substore')) {
-    patch.siderOrder = siderOrder.filter((item) => item !== 'substore')
+  let nextSiderOrder = siderOrder
+  if (nextSiderOrder.includes('substore')) {
+    nextSiderOrder = nextSiderOrder.filter((item) => item !== 'substore')
   }
-  if ((lastSelectedSiderCard as string | undefined) === 'substore') {
+  if (process.env.PPGW_DOCKER === '1') {
+    const dockerHidden = new Set(['gateway', 'sysnet', 'sbweb'])
+    if (nextSiderOrder.some((item) => dockerHidden.has(item))) {
+      nextSiderOrder = nextSiderOrder.filter((item) => !dockerHidden.has(item))
+    }
+    if (lastSelectedSiderCard && dockerHidden.has(lastSelectedSiderCard as string)) {
+      patch.lastSelectedSiderCard = 'proxy'
+    }
+  }
+  if ((lastSelectedSiderCard as string | undefined) === 'substore' && !patch.lastSelectedSiderCard) {
     patch.lastSelectedSiderCard = 'profile'
+  }
+  if (nextSiderOrder.length !== siderOrder.length) {
+    patch.siderOrder = nextSiderOrder
   }
   if (Object.keys(patch).length > 0) {
     await patchAppConfig(patch)
@@ -493,13 +506,17 @@ function initDeeplink(): void {
   }
 }
 
-export async function initBasic(): Promise<void> {
-  if (isInitBasicCompleted) return
+export async function initBasic(force = false): Promise<void> {
+  if (!force && isInitBasicCompleted) return
   if (initBasicPromise) return initBasicPromise
+  if (force) isInitBasicCompleted = false
 
   initBasicPromise = (async () => {
     await initDirs()
     await initConfig()
+    if (force) {
+      await Promise.all([getAppConfig(true), getControledMihomoConfig(true)])
+    }
     await migration()
 
     isInitBasicCompleted = true

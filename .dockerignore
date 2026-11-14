@@ -1,0 +1,13 @@
+.git
+.github
+sniffbox
+image-builder
+data
+clash-party/node_modules
+clash-party/dist
+clash-party/out
+clash-party/extra
+clash-party/.cache
+**/*.log
+.DS_Store
+
