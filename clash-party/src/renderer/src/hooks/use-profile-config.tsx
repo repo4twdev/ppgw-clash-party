@@ -102,6 +102,8 @@ const ProfileConfigContextWrapper: React.FC<{ children: ReactNode }> = ({ childr
       pendingTask.current = change(targetId)
       try {
         await pendingTask.current
+        mutate()
+        window.electron.ipcRenderer.send('updateTrayMenu')
       } catch (e) {
         const errorMsg = (e as { message?: string })?.message || String(e)
         if (errorMsg.includes('reply was never sent')) {

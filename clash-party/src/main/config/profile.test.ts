@@ -3,9 +3,11 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { addProfileUpdater } from '../core/profileUpdater'
+import { subscribeWebEvents } from '../webserver/eventBus'
 import { getOverrideConfig, updateOverrideConfig } from './override'
 import {
   addProfileItem,
+  changeCurrentProfile,
   createProfile,
   getProfileImportInfo,
   getProfileConfig,
@@ -763,5 +765,100 @@ describe('plugin subscription validation follow-ups (V7 regressions)', () => {
       interval: 30,
       autoUpdate: false
     })
+  })
+})
+
+describe('standalone subscription activation & switching', () => {
+  it('activates a newly subscribed remote profile when current is default or another profile', async () => {
+    await updateProfileConfig((c) => {
+      c.current = 'default'
+      return c
+    })
+
+    const events: string[] = []
+    const unsubscribe = subscribeWebEvents((channel) => events.push(channel))
+    try {
+      const added = await addProfileItem({
+        type: 'remote',
+        name: 'New Sub',
+        url: 'https://example.test/sub1.yaml'
+      })
+      expect((await getProfileConfig()).current).toBe(added.id)
+      expect(mocks.restartCore).toHaveBeenCalledTimes(1)
+      expect(events).toContain('profileConfigUpdated')
+
+      const second = await addProfileItem({
+        type: 'remote',
+        name: 'Second Sub',
+        url: 'https://example.test/sub2.yaml'
+      })
+      expect((await getProfileConfig()).current).toBe(second.id)
+      expect(mocks.restartCore).toHaveBeenCalledTimes(2)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('preserves current when refreshing an existing profile', async () => {
+    const added = await addProfileItem({
+      type: 'remote',
+      name: 'Refresh Sub',
+      url: 'https://example.test/refresh.yaml'
+    })
+    mocks.restartCore.mockClear()
+
+    // Switch back to the original profile, then refresh the added one
+    await changeCurrentProfile('remote')
+    mocks.restartCore.mockClear()
+
+    await addProfileItem(added)
+    expect((await getProfileConfig()).current).toBe('remote')
+    expect(mocks.restartCore).not.toHaveBeenCalled()
+  })
+
+  it('ignores orphan local-config.yaml entries when no local profile exists and switches cleanly', async () => {
+    const orphanId = 'orphan-sub-1'
+    writeFileSync(
+      join(testDir, 'local-config.yaml'),
+      [
+        'version: 1',
+        'revision: 1',
+        'draft:',
+        '  sources:',
+        `    - id: src1`,
+        '      name: Orphan Sub',
+        '      mode: http',
+        '      prefix: "[Orphan] "',
+        '      interval: 0',
+        `      profileId: ${orphanId}`,
+        'published:',
+        '  sources:',
+        `    - id: src1`,
+        '      name: Orphan Sub',
+        '      mode: http',
+        '      prefix: "[Orphan] "',
+        '      interval: 0',
+        `      profileId: ${orphanId}`
+      ].join('\n')
+    )
+
+    const added = await addProfileItem({
+      id: orphanId,
+      type: 'local',
+      name: 'Orphan Sub',
+      file: newProfile
+    })
+    expect(added.id).toBe(orphanId)
+    expect((await getProfileConfig()).current).toBe(orphanId)
+
+    const events: string[] = []
+    const unsubscribe = subscribeWebEvents((channel) => events.push(channel))
+    try {
+      await changeCurrentProfile('remote')
+      expect((await getProfileConfig()).current).toBe('remote')
+      expect(events).toContain('profileConfigUpdated')
+    } finally {
+      unsubscribe()
+    }
   })
 })

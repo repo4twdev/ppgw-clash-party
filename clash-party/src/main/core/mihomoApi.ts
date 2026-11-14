@@ -11,6 +11,7 @@ import { floatingWindow } from '../resolve/floatingWindow'
 import { recordTrafficUsage } from '../traffic/recorder'
 import { createLogger } from '../utils/logger'
 import { mihomoWorkConfigPath } from '../utils/dirs'
+import { broadcastWebEvent, clearLastWebEvent } from '../webserver/eventBus'
 import { generateProfile, getRuntimeConfig } from './factory'
 import { syncControlDnsAfterApply } from './dnsOverrideGuard'
 import { getMihomoIpcPath, hasCoreProcess, restartCore } from './manager'
@@ -639,6 +640,7 @@ export const startMihomoConnections = async (): Promise<void> => {
 }
 
 export const stopMihomoConnections = (): void => {
+  clearLastWebEvent('mihomoConnections')
   stopStream(connectionsStream)
 }
 
@@ -659,6 +661,8 @@ const mihomoConnections = async (): Promise<void> => {
       recordTrafficUsage(info)
       if (__LEGACY_BUILD__ || mainWindow?.isVisible()) {
         mainWindow?.webContents.send('mihomoConnections', info)
+      } else {
+        broadcastWebEvent('mihomoConnections', info)
       }
     } catch {
       // ignore
@@ -668,6 +672,7 @@ const mihomoConnections = async (): Promise<void> => {
   ws.onclose = (): void => {
     if (!isCurrentStream(connectionsStream, generation)) return
     connectionsStream.ws = null
+    clearLastWebEvent('mihomoConnections')
     scheduleStreamReconnect(connectionsStream, generation, mihomoConnections)
   }
 

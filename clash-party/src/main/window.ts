@@ -10,7 +10,7 @@ import { dataDir } from './utils/dirs'
 import { mainWindowLogger } from './utils/logger'
 import { atomicWriteFileSync } from './utils/safeFile'
 import { isHttpUrl } from './utils/url'
-import { broadcastWebEvent } from './webserver/eventBus'
+import { broadcastWebEvent, hasWebEventSubscribers } from './webserver/eventBus'
 
 interface WindowState {
   width: number
@@ -277,7 +277,7 @@ export function installHeadlessWindowStub(): void {
   if (mainWindow) return
   mainWindow = {
     isDestroyed: () => false,
-    isVisible: () => false,
+    isVisible: () => hasWebEventSubscribers(),
     isMaximized: () => false,
     isMinimized: () => false,
     isFullScreen: () => false,

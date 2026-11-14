@@ -13,7 +13,7 @@ import {
 } from '@heroui/react'
 import { IoMdMore, IoMdRefresh } from 'react-icons/io'
 import dayjs from '@renderer/utils/dayjs'
-import React, { Key, useMemo, useState } from 'react'
+import React, { Key, useMemo, useRef, useState } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import {
@@ -86,8 +86,7 @@ const ProfileItem: React.FC<Props> = (props) => {
     id: info.id
   })
   const transform = tf ? { x: tf.x, y: tf.y, scaleX: 1, scaleY: 1 } : null
-  const [isActuallyDragging, setIsActuallyDragging] = useState(false)
-  const [clickStartPos, setClickStartPos] = useState<{ x: number; y: number } | null>(null)
+  const pointerStartRef = useRef<{ x: number; y: number; moved: boolean } | null>(null)
 
   const menuItems: MenuItem[] = useMemo(() => {
     const list = [
@@ -224,44 +223,36 @@ const ProfileItem: React.FC<Props> = (props) => {
     setDropdownOpen(true)
   }
 
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (e.button === 0) {
-      setClickStartPos({ x: e.clientX, y: e.clientY })
-      setIsActuallyDragging(false)
+  const handlePointerDownCapture = (e: React.PointerEvent) => {
+    if (!e.isPrimary || e.button !== 0) {
+      pointerStartRef.current = null
+      return
+    }
+    pointerStartRef.current = { x: e.clientX, y: e.clientY, moved: false }
+  }
+
+  const handlePointerMoveCapture = (e: React.PointerEvent) => {
+    const start = pointerStartRef.current
+    if (!start || start.moved) return
+    const dx = e.clientX - start.x
+    const dy = e.clientY - start.y
+    if (dx * dx + dy * dy > 36) {
+      start.moved = true
     }
   }
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!clickStartPos) return
+  const handleCardClick = (e: React.MouseEvent) => {
+    const moved = pointerStartRef.current?.moved ?? false
+    pointerStartRef.current = null
+    if (moved || isDragging) return
 
-    const dx = e.clientX - clickStartPos.x
-    const dy = e.clientY - clickStartPos.y
-    if (dx * dx + dy * dy > 25) {
-      setIsActuallyDragging(true)
-    }
-  }
-
-  const handleMouseUp = (e: React.MouseEvent) => {
-    const cleanup = () => {
-      setClickStartPos(null)
-      setTimeout(() => setIsActuallyDragging(false), 100)
+    // 检查功能按钮或链接点击
+    const target = e.target as Element | null
+    if (target?.closest('button, a, [role="menu"], [role="menuitem"], [data-slot="trigger"]')) {
+      return
     }
 
-    // 只处理左键点击
-    if (e.button !== 0) return cleanup()
-
-    // 检查功能按钮点击
-    const target = e.target as Element
-    if (target?.closest('button, [role="menu"], [role="menuitem"], [data-slot="trigger"]')) {
-      return cleanup()
-    }
-
-    // 处理卡片选中
-    if (!isActuallyDragging && !isDragging && clickStartPos) {
-      onPress?.()
-    }
-
-    cleanup()
+    void onPress?.()
   }
 
   return (
@@ -329,9 +320,9 @@ const ProfileItem: React.FC<Props> = (props) => {
           {...attributes}
           {...listeners}
           className="w-full h-full"
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
+          onPointerDownCapture={handlePointerDownCapture}
+          onPointerMoveCapture={handlePointerMoveCapture}
+          onClick={handleCardClick}
         >
           <ProfileCardContent
             info={info}

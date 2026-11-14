@@ -25,7 +25,7 @@ import {
   updateWebPassword,
   verifyPassword
 } from '../gateway/auth'
-import { subscribeWebEvents } from './eventBus'
+import { getLastWebEvent, subscribeWebEvents } from './eventBus'
 import {
   handlePtyConnection,
   ptyClose,
@@ -295,6 +295,17 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
         ws.send(JSON.stringify({ type: 'event', channel, args }))
       }
     })
+
+    const latestConnectionsArgs = getLastWebEvent('mihomoConnections')
+    if (latestConnectionsArgs && ws.readyState === ws.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'event',
+          channel: 'mihomoConnections',
+          args: latestConnectionsArgs
+        })
+      )
+    }
 
     ws.on('message', async (raw) => {
       let parsed: { id?: string | number; type?: string; channel?: string; args?: unknown[] }

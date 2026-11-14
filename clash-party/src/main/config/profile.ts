@@ -154,6 +154,23 @@ export async function getProfileItem(id: string | undefined): Promise<IProfileIt
   return undefined
 }
 
+async function notifyProfileConfigUpdated(): Promise<void> {
+  try {
+    const { BrowserWindow } = await import('electron')
+    const windows = BrowserWindow?.getAllWindows?.() ?? []
+    if (windows.length > 0) {
+      for (const window of windows) {
+        window.webContents.send('profileConfigUpdated')
+      }
+      return
+    }
+  } catch {
+    // Ignore when Electron BrowserWindow is unavailable (headless / unit tests)
+  }
+  const { broadcastWebEvent } = await import('../webserver/eventBus')
+  broadcastWebEvent('profileConfigUpdated')
+}
+
 export async function changeCurrentProfile(id: string): Promise<void> {
   // 使用队列确保 profile 切换串行执行，避免竞态条件
   let taskError: unknown = null
@@ -182,12 +199,14 @@ export async function changeCurrentProfile(id: string): Promise<void> {
         } else {
           await restartCore()
         }
+        await notifyProfileConfigUpdated()
       } catch (e) {
         // 回滚配置
         await updateProfileConfig((config) => {
           config.current = current
           return config
         })
+        await notifyProfileConfigUpdated()
         taskError = e
       }
     })
@@ -238,10 +257,7 @@ export async function ensureLocalProfileItem(): Promise<IProfileItem> {
     if (next.current === existing?.id) next.current = LOCAL_PROFILE_ID
     return next
   })
-  const { BrowserWindow } = await import('electron')
-  for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('profileConfigUpdated')
-  }
+  await notifyProfileConfigUpdated()
   return item
 }
 
@@ -277,28 +293,34 @@ export async function updateProfileItem(
   }
 }
 
+async function isLinkedLocalSource(profileId: string): Promise<boolean> {
+  if (!profileId) return false
+  const config = await getProfileConfig()
+  if (!config.items.some((candidate) => isLocalProfile(candidate))) return false
+  const { getLocalState } = await import('../local/store')
+  const localState = await getLocalState()
+  return [...localState.draft.sources, ...localState.published.sources].some(
+    (source) => source.profileId === profileId
+  )
+}
+
 export async function addProfileItem(
   item: Partial<IProfileItem>,
   sourceOptions?: LocalSubscriptionOptions
 ): Promise<IProfileItem> {
-  const { getLocalState } = await import('../local/store')
-  const localState = await getLocalState()
-  const isLocalSource = (profileId: string): boolean =>
-    [...localState.draft.sources, ...localState.published.sources].some(
-      (source) => source.profileId === profileId
-    )
   const newItem = await createProfile(item)
-  const sourceProfile = sourceOptions !== undefined || isLocalSource(newItem.id)
+  const sourceProfile = sourceOptions !== undefined || (await isLinkedLocalSource(newItem.id))
   let shouldChangeCurrent = false
   let newProfileIsCurrentAfterUpdate = false
   await updateProfileConfig((config) => {
     const existingIndex = config.items.findIndex((i) => i.id === newItem.id)
-    if (existingIndex !== -1) {
+    const isNewItem = existingIndex === -1
+    if (!isNewItem) {
       config.items[existingIndex] = newItem
     } else {
       config.items.push(newItem)
     }
-    if (!config.current && !sourceProfile) {
+    if (!sourceProfile && (!config.current || isNewItem)) {
       shouldChangeCurrent = true
       newProfileIsCurrentAfterUpdate = true
     }
@@ -309,6 +331,7 @@ export async function addProfileItem(
     const { configureLocalSource } = await import('../local/service')
     await addProfileUpdater(newItem)
     await configureLocalSource(newItem.id, sourceOptions)
+    await notifyProfileConfigUpdated()
     return newItem
   }
 
@@ -327,6 +350,8 @@ export async function addProfileItem(
 
   if (shouldChangeCurrent) {
     await changeCurrentProfile(newItem.id)
+  } else {
+    await notifyProfileConfigUpdated()
   }
   await addProfileUpdater(newItem)
   return newItem
@@ -836,11 +861,7 @@ export async function validateProfileCandidate(
   try {
     const { core = 'mihomo' } = await getAppConfig()
     const baseProfile = await parseProfileContent(item.id, content, item.ageSecretKey)
-    const { getLocalState } = await import('../local/store')
-    const localState = await getLocalState()
-    const isLocalSource = [...localState.draft.sources, ...localState.published.sources].some(
-      (source) => source.profileId === item.id
-    )
+    const isLocalSource = await isLinkedLocalSource(item.id)
     if (isLocalSource) {
       const [{ compileLocalConfig }, { resolveLocalDraft }, { getLocalState }] = await Promise.all([
         import('../local/compiler'),

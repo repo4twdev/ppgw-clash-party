@@ -15,6 +15,7 @@ import PluginItem from '@renderer/components/plugins/plugin-item'
 import PluginInstallModal from '@renderer/components/plugins/plugin-install-modal'
 import EditInfoModal from '@renderer/components/profiles/edit-info-modal'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
+import { useActiveProfile } from '@renderer/hooks/use-active-profile'
 import { usePluginConfig } from '@renderer/hooks/use-plugin-config'
 import {
   getFilePath,
@@ -39,7 +40,6 @@ import { FaPlus } from 'react-icons/fa6'
 import { IoMdRefresh } from 'react-icons/io'
 import useSWR from 'swr'
 import { useTranslation } from 'react-i18next'
-import { parse } from 'yaml'
 import { subscribePluginFile, takePendingPluginFile } from '@renderer/utils/plugin-file-open'
 
 const Profiles: React.FC = () => {
@@ -53,6 +53,7 @@ const Profiles: React.FC = () => {
     changeCurrentProfile,
     mutateProfileConfig
   } = useProfileConfig()
+  const { isLocalActive } = useActiveProfile()
   const { current, items = [] } = profileConfig || {}
   const [sortedItems, setSortedItems] = useState(items)
   const [useProxy, setUseProxy] = useState(false)
@@ -63,51 +64,27 @@ const Profiles: React.FC = () => {
   const [, setNow] = useState(new Date())
   const { pluginConfig, mutatePluginConfig } = usePluginConfig()
   const { data: localConfig } = useSWR('getLocalConfig', getLocalConfig)
-  const localSourceIds = useMemo(
-    () =>
-      new Set(
-        items
-          .filter((item) => {
-            if (!localConfig) return false
-            const providers = parse(localConfig.draft.modules['proxy-providers'])
-            const proxies = parse(localConfig.draft.modules.proxies)
-            const nodePrefix = `[${item.name}] `
-            const isProviderSource =
-              providers &&
-              typeof providers === 'object' &&
-              !Array.isArray(providers) &&
-              (Object.hasOwn(providers, item.name) ||
-                Object.values(providers).some(
-                  (provider) =>
-                    provider &&
-                    typeof provider === 'object' &&
-                    !Array.isArray(provider) &&
-                    'url' in provider &&
-                    provider.url === item.url
-                ))
-            const isNodeSource =
-              Array.isArray(proxies) &&
-              proxies.some(
-                (proxy) =>
-                  proxy &&
-                  typeof proxy === 'object' &&
-                  !Array.isArray(proxy) &&
-                  typeof proxy.name === 'string' &&
-                  proxy.name.startsWith(nodePrefix)
-              )
-            return Boolean(isProviderSource || isNodeSource)
-          })
-          .map((item) => item.id)
-      ),
-    [items, localConfig]
-  )
+  const localSourceIds = useMemo(() => {
+    if (!isLocalActive || !localConfig) return new Set<string>()
+    return new Set(
+      localConfig.draft.sources
+        .map((source) => source.profileId)
+        .filter((id): id is string => Boolean(id) && id !== current)
+    )
+  }, [isLocalActive, localConfig, current])
   const [showPluginImport, setShowPluginImport] = useState(false)
   const [pluginDropFile, setPluginDropFile] = useState<File | null>(null)
   const [pluginFileData, setPluginFileData] = useState<IPluginFilePayload | null>(null)
   // bump per .cpx drop -> remount modal so it loads the new file even when open
   const [pluginDropSeq, setPluginDropSeq] = useState(0)
   const isUrlEmpty = url.trim() === ''
-  const sensors = useSensors(useSensor(PointerSensor))
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: {
+        distance: 6
+      }
+    })
+  )
   const handleImport = async (): Promise<void> => {
     setImportItem({
       name: '',
@@ -273,7 +250,6 @@ const Profiles: React.FC = () => {
         <EditInfoModal
           mode="import"
           item={importItem as IProfileItem}
-          addProfileItem={addProfileItem}
           onImported={() => {
             setUrl('')
           }}
@@ -418,7 +394,7 @@ const Profiles: React.FC = () => {
             {sortedItems.map((item) => (
               <ProfileItem
                 key={item.id}
-                isCurrent={item.id === current && !localSourceIds.has(item.id)}
+                isCurrent={item.id === current}
                 isSource={localSourceIds.has(item.id)}
                 addProfileItem={addProfileItem}
                 removeProfileItem={removeProfileItem}

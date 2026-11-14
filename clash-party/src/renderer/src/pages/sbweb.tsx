@@ -3,8 +3,8 @@ import { Button, Card, CardBody, Chip, Spinner, Tab, Tabs } from '@heroui/react'
 import { IoAlertCircleOutline, IoOpenOutline, IoRefreshOutline } from 'react-icons/io5'
 import BasePage from '@renderer/components/base/base-page'
 import { isBrowserMode } from '@renderer/utils/webIpc'
+import { buildSbWebUrl, type SbWebSection } from '@renderer/utils/sbweb-routes'
 
-type SbWebSection = 'netrec' | 'probe' | 'tunnel'
 type SbWebStatus = 'checking' | 'ready' | 'offline'
 
 const SbWebPage: React.FC = () => {
@@ -76,12 +76,7 @@ const SbWebPage: React.FC = () => {
   }, [reloadKey])
 
   const iframeSrc = useMemo(() => {
-    const hashMap: Record<SbWebSection, string> = {
-      netrec: '#traffic',
-      probe: '#rules',
-      tunnel: '#tunnel'
-    }
-    return `${baseUrl}${hashMap[section]}`
+    return buildSbWebUrl(baseUrl, section)
   }, [baseUrl, section])
 
   return (
@@ -127,7 +122,7 @@ const SbWebPage: React.FC = () => {
               variant="flat"
               isIconOnly
               title="在新标签页打开"
-              onPress={() => window.open(baseUrl, '_blank', 'noopener,noreferrer')}
+              onPress={() => window.open(iframeSrc, '_blank', 'noopener,noreferrer')}
             >
               <IoOpenOutline className="text-lg" />
             </Button>
