@@ -1,26 +1,49 @@
-#!/usr/bin/env bash
-# PPGW x Clash Party Openbox Kiosk Autostart
+#!/bin/sh
+# PPGW x Clash Party Openbox Kiosk Autostart (executed via /bin/sh by openbox-autostart)
 
-xset s off || true
-xset -dpms || true
-xset s noblank || true
+xset s off >/dev/null 2>&1 || true
+xset -dpms >/dev/null 2>&1 || true
+xset s noblank >/dev/null 2>&1 || true
+xsetroot -solid "#18181b" >/dev/null 2>&1 || true
 
 if command -v unclutter >/dev/null 2>&1; then
   unclutter -idle 5 -root &
 fi
+
+export XDG_RUNTIME_DIR="/tmp/runtime-ppgw"
+mkdir -p -m 0700 "$XDG_RUNTIME_DIR" >/dev/null 2>&1 || true
+export NO_AT_BRIDGE=1
+export GTK_USE_PORTAL=0
 
 export PPGW_KIOSK=1
 export PPGW_WEB_PORT=80
 export PPGW_AGENT_SOCK=/run/ppgw-agent.sock
 export PPGW_MIHOMO_SOCK=/tmp/ppgw-mihomo.sock
 
-# Stop headless fallback if X11 Kiosk comes up
-systemctl stop ppgw-clash-headless.service >/dev/null 2>&1 || true
+# Stop headless fallback if X11 Kiosk comes up and wait briefly for SingletonLock release
+if pkill -u ppgw -f 'ozone-platform=headless' >/dev/null 2>&1; then
+  i=0
+  while [ "$i" -lt 15 ] && pgrep -u ppgw -f 'ozone-platform=headless' >/dev/null 2>&1; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+fi
 
 # Respawn Clash Party GUI full-screen if it ever exits
-(
-  while true; do
-    /opt/clash-party/clash-party --no-sandbox
-    sleep 2
-  done
-) &
+# (pure CPU X11 rendering ensures compatibility across Hyper-V hyperv_drm, KVM bochs-drm, VMware & VESA)
+kiosk_loop='while true; do
+  /opt/clash-party/clash-party \
+    --no-sandbox \
+    --disable-gpu \
+    --disable-software-rasterizer \
+    --ozone-platform=x11 \
+    --password-store=basic \
+    --disable-features=DesktopPortal,GlobalShortcutsPortal >>/var/lib/ppgw/kiosk.log 2>&1
+  sleep 2
+done'
+
+if command -v dbus-run-session >/dev/null 2>&1; then
+  dbus-run-session -- /bin/sh -c "$kiosk_loop" >>/var/lib/ppgw/kiosk.log 2>&1 &
+else
+  /bin/sh -c "$kiosk_loop" >>/var/lib/ppgw/kiosk.log 2>&1 &
+fi

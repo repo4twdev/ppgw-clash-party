@@ -8,8 +8,6 @@ export const DEFAULT_NAMESERVER_POLICY: IAppConfig['nameserverPolicy'] = {}
 
 export const DEFAULT_ENABLE_TRAFFIC_LOGGER = true
 
-export const DEFAULT_USE_SUB_STORE = true
-
 export const DEFAULT_YAML_MAX_ALIAS_COUNT = 100
 
 export function normalizeYamlMaxAliasCount(value: unknown): number {
@@ -35,7 +33,6 @@ export const DEFAULT_SIDER_ORDER: SiderCardKey[] = [
   'dns',
   'sniff',
   'log',
-  'substore',
   'network',
   'usage'
 ]

@@ -2,8 +2,8 @@ import { Tabs, Tab } from '@heroui/react'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { useControledMihomoConfig } from '@renderer/hooks/use-controled-mihomo-config'
 import { useGroups } from '@renderer/hooks/use-groups'
-import { mihomoCloseAllConnections, patchMihomoConfig, updateTrayIcon } from '@renderer/utils/ipc'
-import { Key } from 'react'
+import { mihomoCloseAllConnections, updateTrayIcon } from '@renderer/utils/ipc'
+import { Key, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 interface Props {
@@ -18,18 +18,40 @@ const OutboundModeSwitcher: React.FC<Props> = ({ iconOnly, expanded = false }: P
   const { appConfig } = useAppConfig()
   const { autoCloseConnection = true, disableAnimations = false } = appConfig || {}
   const { mode } = controledMihomoConfig || {}
+  const [pendingMode, setPendingMode] = useState<OutboundMode | null>(null)
 
-  const onChangeMode = async (mode: OutboundMode): Promise<void> => {
-    await patchControledMihomoConfig({ mode })
-    await patchMihomoConfig({ mode })
-    if (autoCloseConnection) {
-      await mihomoCloseAllConnections()
+  useEffect(() => {
+    if (mode && pendingMode === mode) {
+      setPendingMode(null)
     }
-    mutateGroups()
-    window.electron.ipcRenderer.send('updateTrayMenu')
-    await updateTrayIcon()
+  }, [mode, pendingMode])
+
+  const activeMode = pendingMode ?? mode
+
+  const onChangeMode = async (nextMode: OutboundMode): Promise<void> => {
+    if (nextMode === activeMode) return
+    setPendingMode(nextMode)
+    try {
+      await patchControledMihomoConfig({ mode: nextMode })
+      if (autoCloseConnection) {
+        try {
+          await mihomoCloseAllConnections()
+        } catch {
+          // Core may still be starting or have zero active connections
+        }
+      }
+      mutateGroups()
+      window.electron.ipcRenderer.send('updateTrayMenu')
+      try {
+        await updateTrayIcon()
+      } catch {
+        // Ignore tray icon update errors in headless/browser mode
+      }
+    } finally {
+      setPendingMode(null)
+    }
   }
-  if (!mode) return null
+  if (!activeMode) return null
   if (iconOnly) {
     return (
       <Tabs
@@ -38,9 +60,9 @@ const OutboundModeSwitcher: React.FC<Props> = ({ iconOnly, expanded = false }: P
         aria-label={t('sider.cards.outbound.title')}
         disableAnimation={disableAnimations}
         color="primary"
-        selectedKey={mode}
+        selectedKey={activeMode}
         classNames={{
-          base: 'w-full',
+          base: 'w-full app-nodrag',
           tabWrapper: 'w-full',
           tabList: 'bg-content1 shadow-medium outbound-mode-card w-full',
           tab: 'justify-start px-0',
@@ -49,13 +71,13 @@ const OutboundModeSwitcher: React.FC<Props> = ({ iconOnly, expanded = false }: P
           cursor:
             'right-1 !w-auto data-[animated=true]:transition-[top,height] motion-reduce:transition-none'
         }}
-        onSelectionChange={(key: Key) => onChangeMode(key as OutboundMode)}
+        onSelectionChange={(key: Key) => void onChangeMode(key as OutboundMode)}
       >
         {(['rule', 'global', 'direct'] as const).map((value) => (
           <Tab
             key={value}
             aria-label={t(`sider.cards.outbound.${value}`)}
-            className={mode === value ? 'font-bold' : ''}
+            className={activeMode === value ? 'font-bold' : ''}
             title={
               <span className="flex items-center">
                 <span className="sider-mode-icon">{value[0].toUpperCase()}</span>
@@ -75,24 +97,25 @@ const OutboundModeSwitcher: React.FC<Props> = ({ iconOnly, expanded = false }: P
       aria-label={t('sider.cards.outbound.title')}
       disableAnimation={disableAnimations}
       color="primary"
-      selectedKey={mode}
+      selectedKey={activeMode}
       classNames={{
+        base: 'app-nodrag',
         tabList: 'bg-content1 shadow-medium outbound-mode-card'
       }}
-      onSelectionChange={(key: Key) => onChangeMode(key as OutboundMode)}
+      onSelectionChange={(key: Key) => void onChangeMode(key as OutboundMode)}
     >
       <Tab
-        className={`${mode === 'rule' ? 'font-bold' : ''}`}
+        className={`${activeMode === 'rule' ? 'font-bold' : ''}`}
         key="rule"
         title={t('sider.cards.outbound.rule')}
       />
       <Tab
-        className={`${mode === 'global' ? 'font-bold' : ''}`}
+        className={`${activeMode === 'global' ? 'font-bold' : ''}`}
         key="global"
         title={t('sider.cards.outbound.global')}
       />
       <Tab
-        className={`${mode === 'direct' ? 'font-bold' : ''}`}
+        className={`${activeMode === 'direct' ? 'font-bold' : ''}`}
         key="direct"
         title={t('sider.cards.outbound.direct')}
       />

@@ -1,0 +1,637 @@
+#!/usr/bin/env bash
+# PPGW x Clash Party — Interactive HDMI / VM Console Network & Appliance TUI
+# Runs automatically on tty1 (and via `ppgw-console` over SSH / Web PTY).
+# Uses pure ASCII on Linux hardware/VM consoles (/dev/tty*, TERM=linux) so
+# framebuffer consoles never display garbled UTF-8 blocks, and bilingual UTF-8 on PTS.
+set -uo pipefail
+
+SOCK="${PPGW_AGENT_SOCK:-/run/ppgw-agent.sock}"
+TTY_DEV="$(tty 2>/dev/null || true)"
+USE_CN=0
+if [[ "${TTY_DEV}" == /dev/pts/* && "${TERM:-}" != "linux" && "${TERM:-}" != vt* ]]; then
+  USE_CN=1
+fi
+
+tr_msg() {
+  if [[ "${USE_CN}" -eq 1 ]]; then
+    printf '%s' "$2"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+C_RESET=$'\033[0m'
+C_BOLD=$'\033[1m'
+C_DIM=$'\033[2m'
+C_GREEN=$'\033[32m'
+C_YELLOW=$'\033[33m'
+C_RED=$'\033[31m'
+C_CYAN=$'\033[36m'
+
+agent_get() {
+  local path="$1"
+  [[ -S "${SOCK}" ]] || return 1
+  curl -fsS --max-time 4 --unix-socket "${SOCK}" "http://localhost${path}" 2>/dev/null
+}
+
+agent_post() {
+  local path="$1"
+  local payload="${2:-}"
+  [[ -S "${SOCK}" ]] || return 1
+  if [[ -n "${payload}" ]]; then
+    curl -fsS --max-time 10 --unix-socket "${SOCK}" \
+      -H "Content-Type: application/json" \
+      -X POST --data-raw "${payload}" \
+      "http://localhost${path}" 2>/dev/null
+  else
+    curl -fsS --max-time 10 --unix-socket "${SOCK}" \
+      -X POST "http://localhost${path}" 2>/dev/null
+  fi
+}
+
+is_valid_ipv4() {
+  local ip="$1"
+  local IFS='.'
+  local -a octets=()
+  [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  read -r -a octets <<<"${ip}"
+  [[ "${#octets[@]}" -eq 4 ]] || return 1
+  local o
+  for o in "${octets[@]}"; do
+    # Reject leading zeros like 010 except single '0'
+    [[ "${o}" =~ ^0[0-9]+$ ]] && return 1
+    (( o >= 0 && o <= 255 )) || return 1
+  done
+  return 0
+}
+
+netmask_to_prefix() {
+  local mask="$1"
+  if [[ "${mask}" =~ ^[0-9]{1,2}$ ]]; then
+    if (( mask >= 1 && mask <= 32 )); then
+      printf '%d' "${mask}"
+      return 0
+    fi
+    return 1
+  fi
+  is_valid_ipv4 "${mask}" || return 1
+  local IFS='.'
+  local -a octets=()
+  read -r -a octets <<<"${mask}"
+  local val=$(( (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3] ))
+  (( val > 0 )) || return 1
+  local prefix=0
+  local seen_zero=0
+  local bit
+  for (( bit = 31; bit >= 0; bit-- )); do
+    if (( (val >> bit) & 1 )); then
+      if (( seen_zero == 1 )); then
+        return 1
+      fi
+      (( prefix++ ))
+    else
+      seen_zero=1
+    fi
+  done
+  (( prefix >= 1 && prefix <= 32 )) || return 1
+  printf '%d' "${prefix}"
+}
+
+format_uptime() {
+  local secs="${1:-0}"
+  local d=$(( secs / 86400 ))
+  local h=$(( (secs % 86400) / 3600 ))
+  local m=$(( (secs % 3600) / 60 ))
+  if (( d > 0 )); then
+    printf '%dd %02dh %02dm' "${d}" "${h}" "${m}"
+  else
+    printf '%02dh %02dm %02ds' "${h}" "${m}" "$(( secs % 60 ))"
+  fi
+}
+
+pause_enter() {
+  echo ""
+  local dummy=""
+  read -r -p "$(tr_msg "Press [Enter] to return to menu..." "按 [Enter] 回车返回主菜单...")" dummy || true
+}
+
+wait_for_agent_briefly() {
+  local i
+  for i in 1 2 3 4 5; do
+    [[ -S "${SOCK}" ]] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+render_dashboard() {
+  clear 2>/dev/null || printf '\033c'
+
+  local edition_label="Web-Only Gateway (Headless)"
+  local edition_cn="纯 Web 网关版 (无桌面精简版)"
+  if [[ -x /opt/clash-party/mihomo-party ]]; then
+    edition_label="Kiosk + Web Gateway"
+    edition_cn="Kiosk 桌面 + Web 完整版"
+  fi
+
+  local status_json=""
+  if wait_for_agent_briefly; then
+    status_json="$(agent_get "/v1/status" || true)"
+  fi
+
+  local web_up=0
+  if ss -tln 2>/dev/null | grep -Eq ':(80|18080)[[:space:]]'; then
+    web_up=1
+  elif curl -fsS --max-time 1 http://127.0.0.1/api/auth/status >/dev/null 2>&1; then
+    web_up=1
+  fi
+
+  echo "${C_CYAN}============================================================================${C_RESET}"
+  printf "  ${C_BOLD}PPGW x Clash Party${C_RESET} — %s\n" "$(tr_msg "${edition_label}" "${edition_cn}")"
+  echo "${C_CYAN}============================================================================${C_RESET}"
+
+  if [[ -n "${status_json}" ]] && command -v jq >/dev/null 2>&1; then
+    local hostname kernel uptime_secs active_if active_ip active_gw net_mode ipv4_mode cfg_ip cfg_dns
+    local sb_run mh_run ssh_run
+    hostname="$(jq -r '.hostname // "ppgw-gateway"' <<<"${status_json}")"
+    kernel="$(jq -r '.kernel // "-"' <<<"${status_json}")"
+    uptime_secs="$(jq -r '.uptime_secs // 0' <<<"${status_json}")"
+    active_if="$(jq -r '.active_interface // "-"' <<<"${status_json}")"
+    active_ip="$(jq -r '.active_ipv4 // ""' <<<"${status_json}")"
+    active_gw="$(jq -r '.active_gateway // "-"' <<<"${status_json}")"
+    net_mode="$(jq -r '.network.mode // "single"' <<<"${status_json}")"
+    ipv4_mode="$(jq -r '.network.ipv4_mode // "dhcp"' <<<"${status_json}")"
+    cfg_ip="$(jq -r '.network.ipv4_address // ""' <<<"${status_json}")"
+    cfg_dns="$(jq -r '(.network.ipv4_dns // []) | join(", ")' <<<"${status_json}")"
+    sb_run="$(jq -r '.services.sniffbox_running // false' <<<"${status_json}")"
+    mh_run="$(jq -r '.services.mihomo_running // false' <<<"${status_json}")"
+    ssh_run="$(jq -r '.services.ssh_running // false' <<<"${status_json}")"
+
+    local mode_desc=""
+    if [[ "${ipv4_mode}" == "static" ]]; then
+      mode_desc="Static (${cfg_ip:-unset})"
+    else
+      mode_desc="DHCP"
+    fi
+    if [[ "${net_mode}" == "bridge" ]]; then
+      mode_desc="${mode_desc} / Bridge (br0)"
+    else
+      mode_desc="${mode_desc} / Single NIC"
+    fi
+
+    local sb_badge="${C_RED}STOPPED${C_RESET}"
+    [[ "${sb_run}" == "true" ]] && sb_badge="${C_GREEN}RUNNING${C_RESET}"
+    local mh_badge="${C_RED}STOPPED${C_RESET}"
+    [[ "${mh_run}" == "true" ]] && mh_badge="${C_GREEN}RUNNING${C_RESET}"
+    local web_badge="${C_YELLOW}STARTING${C_RESET}"
+    [[ "${web_up}" -eq 1 ]] && web_badge="${C_GREEN}LISTENING :80${C_RESET}"
+    local ssh_badge="${C_DIM}DISABLED${C_RESET}"
+    [[ "${ssh_run}" == "true" ]] && ssh_badge="${C_GREEN}RUNNING :22${C_RESET}"
+
+    printf "  %-16s : %s (Kernel %s, Uptime %s)\n" \
+      "$(tr_msg "Host / System" "主机 / 系统")" "${hostname}" "${kernel}" "$(format_uptime "${uptime_secs}")"
+    printf "  %-16s : Sniffbox [%s]  Mihomo [%s]  Web [%s]  SSH [%s]\n" \
+      "$(tr_msg "Core Services" "核心服务状态")" "${sb_badge}" "${mh_badge}" "${web_badge}" "${ssh_badge}"
+    printf "  %-16s : %s\n" \
+      "$(tr_msg "Network Mode" "网络配置模式")" "${mode_desc}"
+    printf "  %-16s : %s (via %s)   Gateway: %s\n" \
+      "$(tr_msg "Active IPv4" "当前生效 IPv4")" \
+      "${active_ip:-$(tr_msg "Not acquired yet" "尚未获取 IP")}" \
+      "${active_if}" "${active_gw}"
+    printf "  %-16s : %s\n" \
+      "$(tr_msg "DNS Servers" "DNS 服务器")" "${cfg_dns:--}"
+
+    echo "${C_CYAN}----------------------------------------------------------------------------${C_RESET}"
+    if [[ -n "${active_ip}" ]]; then
+      printf "  ${C_BOLD}%s : ${C_GREEN}http://%s/${C_RESET}\n" \
+        "$(tr_msg "LAN Web Console" "局域网 Web 管理地址")" "${active_ip}"
+    else
+      printf "  ${C_BOLD}%s : ${C_YELLOW}%s${C_RESET}\n" \
+        "$(tr_msg "LAN Web Console" "局域网 Web 管理地址")" \
+        "$(tr_msg "Waiting for IPv4 address (configure Static IP [1] or check cable)" "等待获取 IPv4（可按 [1] 配置静态 IP 或检查网线连接）")"
+    fi
+    echo "${C_CYAN}----------------------------------------------------------------------------${C_RESET}"
+
+    printf "  ${C_BOLD}%-10s %-10s %-19s %s${C_RESET}\n" "NIC" "LINK" "MAC" "IPv4"
+    while IFS=$'\t' read -r n_name n_carrier n_oper n_mac n_ips; do
+      [[ -z "${n_name}" ]] && continue
+      local link_txt="${C_RED}DOWN${C_RESET}"
+      if [[ "${n_carrier}" == "true" || "${n_oper}" == "up" ]]; then
+        link_txt="${C_GREEN}UP${C_RESET}  "
+      fi
+      printf "  %-10s [%b]   %-19s %s\n" "${n_name}" "${link_txt}" "${n_mac}" "${n_ips:--}"
+    done < <(jq -r '.nics[] | select(.is_physical or .is_bridge) | [.name, (.carrier|tostring), .operstate, .mac, (.ipv4 | join(", "))] | @tsv' <<<"${status_json}")
+  else
+    # Fallback view when sb-agent or jq is unavailable
+    local fallback_ip
+    fallback_ip="$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}' || true)"
+    printf "  %-16s : %s\n" "$(tr_msg "Agent Socket" "Agent 状态")" "$(tr_msg "Initializing / Offline" "正在初始化或未连接")"
+    printf "  %-16s : %s\n" "$(tr_msg "Active IPv4" "当前 IPv4")" "${fallback_ip:-none}"
+    if [[ -n "${fallback_ip}" ]]; then
+      printf "  ${C_BOLD}%s : ${C_GREEN}http://%s/${C_RESET}\n" \
+        "$(tr_msg "LAN Web Console" "局域网 Web 管理地址")" "${fallback_ip}"
+    fi
+    echo "${C_CYAN}----------------------------------------------------------------------------${C_RESET}"
+    ip -br link show 2>/dev/null | grep -Ev '^lo' | sed 's/^/  /' || true
+  fi
+
+  echo "${C_CYAN}============================================================================${C_RESET}"
+  printf "  ${C_BOLD}[1]${C_RESET} %s\n" "$(tr_msg "Configure Static IPv4 (NIC / IP / Mask / Gateway / DNS)" "配置网卡静态 IPv4 地址 (网卡 / IP / 掩码 / 网关 / DNS)")"
+  printf "  ${C_BOLD}[2]${C_RESET} %s\n" "$(tr_msg "Switch to DHCP (Automatic IP on Primary NIC)" "切换为单网口 DHCP 自动获取 IP")"
+  printf "  ${C_BOLD}[3]${C_RESET} %s\n" "$(tr_msg "Refresh Status (or press Enter)" "刷新网卡与服务状态 (或直接回车)")"
+  printf "  ${C_BOLD}[4]${C_RESET} %s\n" "$(tr_msg "Ping / Network Connectivity Test" "Ping 网络连通性测试")"
+  printf "  ${C_BOLD}[5]${C_RESET} %s\n" "$(tr_msg "Reset Web Console Login Password" "重置 Web 控制台登录密码")"
+  printf "  ${C_BOLD}[6]${C_RESET} %s\n" "$(tr_msg "Open System Root Shell" "进入系统命令行终端 (Root Shell)")"
+  printf "  ${C_BOLD}[7]${C_RESET} %s\n" "$(tr_msg "Reboot Gateway" "重启网关系统 (Reboot)")"
+  printf "  ${C_BOLD}[8]${C_RESET} %s\n" "$(tr_msg "Power Off Gateway" "关闭网关电源 (Power Off)")"
+  echo "${C_CYAN}============================================================================${C_RESET}"
+}
+
+configure_static_ip() {
+  echo ""
+  echo "${C_BOLD}--- $(tr_msg "Configure Static IPv4 (type 'q' at any prompt to cancel)" "配置静态 IPv4（任意步骤输入 q 可取消返回）") ---${C_RESET}"
+
+  local status_json net_json
+  status_json="$(agent_get "/v1/status" || true)"
+  net_json="$(agent_get "/v1/network" || true)"
+  if [[ -z "${status_json}" || -z "${net_json}" ]] || ! command -v jq >/dev/null 2>&1; then
+    echo "${C_RED}$(tr_msg "Error: sb-agent is not ready on ${SOCK}." "错误：sb-agent 服务尚未就绪 (${SOCK})。")${C_RESET}"
+    pause_enter
+    return
+  fi
+
+  local -a phys_nics=()
+  while IFS= read -r nic; do
+    [[ -n "${nic}" ]] && phys_nics+=("${nic}")
+  done < <(jq -r '.nics[] | select(.is_physical) | .name' <<<"${status_json}")
+
+  if [[ "${#phys_nics[@]}" -eq 0 ]]; then
+    phys_nics=("eth0")
+  fi
+
+  local cur_mode cur_nic cur_ip_cidr cur_gw cur_dns active_ip active_gw
+  cur_mode="$(jq -r '.mode // "single"' <<<"${net_json}")"
+  cur_nic="$(jq -r '.primary_nic // ""' <<<"${net_json}")"
+  cur_ip_cidr="$(jq -r '.ipv4_address // ""' <<<"${net_json}")"
+  cur_gw="$(jq -r '.ipv4_gateway // ""' <<<"${net_json}")"
+  cur_dns="$(jq -r '(.ipv4_dns // ["223.5.5.5","119.29.29.29"]) | join(", ")' <<<"${net_json}")"
+  active_ip="$(jq -r '.active_ipv4 // ""' <<<"${status_json}")"
+  active_gw="$(jq -r '.active_gateway // ""' <<<"${status_json}")"
+
+  [[ -z "${cur_nic}" ]] && cur_nic="${phys_nics[0]}"
+  [[ -z "${cur_dns}" ]] && cur_dns="223.5.5.5, 119.29.29.29"
+
+  local chosen_mode="single"
+  local chosen_nic="${cur_nic}"
+
+  if [[ "${#phys_nics[@]}" -gt 1 ]]; then
+    echo ""
+    echo "$(tr_msg "Available Network Interfaces:" "可用物理网卡列表：")"
+    local idx=1
+    local n
+    for n in "${phys_nics[@]}"; do
+      printf "  [%d] %s\n" "${idx}" "${n}"
+      (( idx++ ))
+    done
+    printf "  [b] %s\n" "$(tr_msg "Bridge all physical NICs (br0 LAN switch mode)" "桥接所有物理网口 (br0 盲插网桥模式)")"
+
+    local default_sel="${cur_nic}"
+    [[ "${cur_mode}" == "bridge" ]] && default_sel="b"
+    while true; do
+      local nic_input=""
+      read -r -p "$(tr_msg "Select NIC number, name, or 'b' [${default_sel}]: " "请选择网卡序号、名称或 b [${default_sel}]: ")" nic_input || return
+      nic_input="${nic_input//[[:space:]]/}"
+      [[ "${nic_input}" == "q" || "${nic_input}" == "Q" ]] && return
+      [[ -z "${nic_input}" ]] && nic_input="${default_sel}"
+
+      if [[ "${nic_input}" == "b" || "${nic_input}" == "B" || "${nic_input}" == "br0" ]]; then
+        chosen_mode="bridge"
+        chosen_nic=""
+        break
+      elif [[ "${nic_input}" =~ ^[0-9]+$ ]] && (( nic_input >= 1 && nic_input <= ${#phys_nics[@]} )); then
+        chosen_mode="single"
+        chosen_nic="${phys_nics[$((nic_input - 1))]}"
+        break
+      else
+        local matched=""
+        for n in "${phys_nics[@]}"; do
+          [[ "${n}" == "${nic_input}" ]] && matched="${n}" && break
+        done
+        if [[ -n "${matched}" ]]; then
+          chosen_mode="single"
+          chosen_nic="${matched}"
+          break
+        fi
+        echo "${C_YELLOW}$(tr_msg "Invalid interface selection, please try again." "无效的网卡选择，请重试。")${C_RESET}"
+      fi
+    done
+  else
+    chosen_mode="single"
+    chosen_nic="${phys_nics[0]}"
+    printf "  %s: ${C_BOLD}%s${C_RESET}\n" "$(tr_msg "Target Interface" "目标配置网卡")" "${chosen_nic}"
+  fi
+
+  # Determine smart default IPv4/CIDR
+  local default_ip_cidr="${cur_ip_cidr}"
+  if [[ -z "${default_ip_cidr}" && -n "${active_ip}" ]]; then
+    default_ip_cidr="${active_ip}/24"
+  fi
+
+  local final_ip=""
+  local final_prefix=""
+  while true; do
+    local ip_prompt
+    if [[ -n "${default_ip_cidr}" ]]; then
+      ip_prompt="$(tr_msg "IPv4 Address (e.g. 192.168.1.2/24 or 192.168.1.2) [${default_ip_cidr}]: " "IPv4 地址 (如 192.168.1.2/24 或 192.168.1.2) [${default_ip_cidr}]: ")"
+    else
+      ip_prompt="$(tr_msg "IPv4 Address (e.g. 192.168.1.2/24 or 192.168.1.2): " "IPv4 地址 (如 192.168.1.2/24 或 192.168.1.2): ")"
+    fi
+    local ip_input=""
+    read -r -p "${ip_prompt}" ip_input || return
+    ip_input="${ip_input//[[:space:]]/}"
+    [[ "${ip_input}" == "q" || "${ip_input}" == "Q" ]] && return
+    [[ -z "${ip_input}" ]] && ip_input="${default_ip_cidr}"
+
+    if [[ -z "${ip_input}" ]]; then
+      echo "${C_YELLOW}$(tr_msg "IPv4 address cannot be empty." "IPv4 地址不能为空。")${C_RESET}"
+      continue
+    fi
+
+    if [[ "${ip_input}" == */* ]]; then
+      local part_ip="${ip_input%%/*}"
+      local part_mask="${ip_input#*/}"
+      local parsed_pfx=""
+      if is_valid_ipv4 "${part_ip}" && parsed_pfx="$(netmask_to_prefix "${part_mask}")"; then
+        final_ip="${part_ip}"
+        final_prefix="${parsed_pfx}"
+        break
+      fi
+      echo "${C_YELLOW}$(tr_msg "Invalid CIDR format. Example: 192.168.1.2/24" "无效的 CIDR 地址格式，示例：192.168.1.2/24")${C_RESET}"
+    else
+      if is_valid_ipv4 "${ip_input}"; then
+        final_ip="${ip_input}"
+        while true; do
+          local mask_input=""
+          read -r -p "$(tr_msg "Subnet Mask or Prefix (e.g. 24 or 255.255.255.0) [24]: " "子网掩码或前缀长度 (如 24 或 255.255.255.0) [24]: ")" mask_input || return
+          mask_input="${mask_input//[[:space:]]/}"
+          [[ "${mask_input}" == "q" || "${mask_input}" == "Q" ]] && return
+          [[ -z "${mask_input}" ]] && mask_input="24"
+          local parsed_pfx=""
+          if parsed_pfx="$(netmask_to_prefix "${mask_input}")"; then
+            final_prefix="${parsed_pfx}"
+            break
+          fi
+          echo "${C_YELLOW}$(tr_msg "Invalid subnet mask / prefix (use 1-32 or e.g. 255.255.255.0)." "无效的子网掩码或前缀（请输入 1-32 或如 255.255.255.0）。")${C_RESET}"
+        done
+        break
+      fi
+      echo "${C_YELLOW}$(tr_msg "Invalid IPv4 address. Example: 192.168.1.2" "无效的 IPv4 地址，示例：192.168.1.2")${C_RESET}"
+    fi
+  done
+
+  local final_cidr="${final_ip}/${final_prefix}"
+
+  # Suggest Gateway: keep cur_gw / active_gw if same /24 prefix, otherwise a.b.c.1
+  local ip_abc="${final_ip%.*}"
+  local suggested_gw="${ip_abc}.1"
+  if [[ -n "${cur_gw}" && "${cur_gw%.*}" == "${ip_abc}" ]]; then
+    suggested_gw="${cur_gw}"
+  elif [[ -n "${active_gw}" && "${active_gw%.*}" == "${ip_abc}" ]]; then
+    suggested_gw="${active_gw}"
+  fi
+  if [[ "${suggested_gw}" == "${final_ip}" ]]; then
+    suggested_gw="${ip_abc}.254"
+  fi
+
+  local final_gw=""
+  while true; do
+    local gw_input=""
+    read -r -p "$(tr_msg "Default Gateway ('-' for none) [${suggested_gw}]: " "默认网关 IPv4 (输入 '-' 表示不设网关) [${suggested_gw}]: ")" gw_input || return
+    gw_input="${gw_input//[[:space:]]/}"
+    [[ "${gw_input}" == "q" || "${gw_input}" == "Q" ]] && return
+    [[ -z "${gw_input}" ]] && gw_input="${suggested_gw}"
+
+    if [[ "${gw_input}" == "-" || "${gw_input}" == "none" ]]; then
+      final_gw=""
+      break
+    elif is_valid_ipv4 "${gw_input}"; then
+      final_gw="${gw_input}"
+      break
+    fi
+    echo "${C_YELLOW}$(tr_msg "Invalid gateway IPv4 address." "无效的网关 IPv4 地址。")${C_RESET}"
+  done
+
+  local -a final_dns_arr=()
+  while true; do
+    local dns_input=""
+    read -r -p "$(tr_msg "DNS Servers (comma/space separated) [${cur_dns}]: " "DNS 服务器 (多个用逗号或空格分隔) [${cur_dns}]: ")" dns_input || return
+    [[ "${dns_input//[[:space:]]/}" == "q" || "${dns_input//[[:space:]]/}" == "Q" ]] && return
+    [[ -z "${dns_input//[[:space:]]/}" ]] && dns_input="${cur_dns}"
+
+    final_dns_arr=()
+    local dns_norm="${dns_input//,/ }"
+    local dns_ok=1
+    local d_tok
+    for d_tok in ${dns_norm}; do
+      if is_valid_ipv4 "${d_tok}"; then
+        final_dns_arr+=("${d_tok}")
+      else
+        dns_ok=0
+        echo "${C_YELLOW}$(tr_msg "Invalid DNS IPv4: ${d_tok}" "无效的 DNS IPv4 地址: ${d_tok}")${C_RESET}"
+        break
+      fi
+    done
+    if (( dns_ok == 1 && ${#final_dns_arr[@]} > 0 )); then
+      break
+    elif (( dns_ok == 1 )); then
+      final_dns_arr=("223.5.5.5" "119.29.29.29")
+      break
+    fi
+  done
+
+  echo ""
+  echo "${C_CYAN}------------------------------------------------------------${C_RESET}"
+  if [[ "${chosen_mode}" == "bridge" ]]; then
+    printf "  %-16s : Bridge (br0 - all physical NICs)\n" "$(tr_msg "Mode / NIC" "模式 / 网卡")"
+  else
+    printf "  %-16s : Single NIC (%s)\n" "$(tr_msg "Mode / NIC" "模式 / 网卡")" "${chosen_nic}"
+  fi
+  printf "  %-16s : %s\n" "Static IPv4" "${final_cidr}"
+  printf "  %-16s : %s\n" "Gateway" "${final_gw:-(none)}"
+  printf "  %-16s : %s\n" "DNS" "${final_dns_arr[*]}"
+  echo "${C_CYAN}------------------------------------------------------------${C_RESET}"
+
+  local confirm=""
+  read -r -p "$(tr_msg "Apply Static IPv4 configuration now? [Y/n]: " "立即应用该静态 IP 配置？[Y/n]: ")" confirm || return
+  confirm="${confirm//[[:space:]]/}"
+  if [[ -n "${confirm}" && ! "${confirm}" =~ ^[Yy]$ ]]; then
+    echo "$(tr_msg "Cancelled." "已取消。")"
+    sleep 1
+    return
+  fi
+
+  local dns_json
+  dns_json="$(printf '%s\n' "${final_dns_arr[@]}" | jq -R . | jq -s .)"
+
+  local new_net_payload
+  if [[ "${chosen_mode}" == "bridge" ]]; then
+    new_net_payload="$(jq -c \
+      --arg addr "${final_cidr}" \
+      --arg gw "${final_gw}" \
+      --argjson dns "${dns_json}" \
+      '.mode = "bridge" | .primary_nic = "" | .bridge_nics = [] | .ipv4_mode = "static" | .ipv4_address = $addr | .ipv4_gateway = $gw | .ipv4_dns = $dns' \
+      <<<"${net_json}")"
+  else
+    new_net_payload="$(jq -c \
+      --arg nic "${chosen_nic}" \
+      --arg addr "${final_cidr}" \
+      --arg gw "${final_gw}" \
+      --argjson dns "${dns_json}" \
+      '.mode = "single" | .primary_nic = $nic | .ipv4_mode = "static" | .ipv4_address = $addr | .ipv4_gateway = $gw | .ipv4_dns = $dns' \
+      <<<"${net_json}")"
+  fi
+
+  echo "$(tr_msg "Applying Static IP via sb-agent & systemd-networkd..." "正在通过 sb-agent 与 systemd-networkd 应用静态 IP...")"
+  local resp=""
+  if resp="$(agent_post "/v1/network/apply" "${new_net_payload}")" && [[ "$(jq -r '.ok // false' <<<"${resp}")" == "true" ]]; then
+    sleep 1.5
+    echo "${C_GREEN}[OK] $(tr_msg "Static IP applied! Web Console:" "静态 IP 配置已生效！Web 管理地址:") http://${final_ip}/${C_RESET}"
+  else
+    echo "${C_RED}[ERROR] $(tr_msg "Failed to apply network configuration:" "应用网络配置失败:") ${resp:-connection error}${C_RESET}"
+  fi
+  pause_enter
+}
+
+switch_to_dhcp() {
+  echo ""
+  local confirm=""
+  read -r -p "$(tr_msg "Switch network back to Single-NIC DHCP automatic IP? [y/N]: " "确认切换回单网口 DHCP 自动获取 IP？[y/N]: ")" confirm || return
+  if [[ ! "${confirm//[[:space:]]/}" =~ ^[Yy]$ ]]; then
+    return
+  fi
+
+  echo "$(tr_msg "Resetting network to DHCP..." "正在切换为 DHCP 自动获取 IP...")"
+  if [[ -S "${SOCK}" ]]; then
+    agent_post "/v1/network/reset-dhcp" >/dev/null || /usr/local/bin/sb-agent --reset-dhcp-once
+  else
+    /usr/local/bin/sb-agent --reset-dhcp-once
+  fi
+
+  local i new_ip=""
+  for i in 1 2 3 4 5; do
+    sleep 1
+    local st
+    st="$(agent_get "/v1/status" || true)"
+    if [[ -n "${st}" ]] && command -v jq >/dev/null 2>&1; then
+      new_ip="$(jq -r '.active_ipv4 // ""' <<<"${st}")"
+      [[ -n "${new_ip}" ]] && break
+    fi
+  done
+
+  if [[ -n "${new_ip}" ]]; then
+    echo "${C_GREEN}[OK] $(tr_msg "DHCP lease acquired! Web Console:" "已获取 DHCP 地址！Web 管理地址:") http://${new_ip}/${C_RESET}"
+  else
+    echo "${C_YELLOW}[INFO] $(tr_msg "Switched to DHCP (waiting for router DHCP lease...)" "已切换为 DHCP（正在等待上游路由器分配地址...）")${C_RESET}"
+  fi
+  pause_enter
+}
+
+run_ping_test() {
+  echo ""
+  local target=""
+  read -r -p "$(tr_msg "Target IP or Hostname [223.5.5.5]: " "请输入要测试的 IP 或域名 [223.5.5.5]: ")" target || return
+  target="${target//[[:space:]]/}"
+  [[ -z "${target}" ]] && target="223.5.5.5"
+  echo ""
+  ping -c 4 -W 2 "${target}" || true
+  pause_enter
+}
+
+reset_web_password() {
+  echo ""
+  local confirm=""
+  read -r -p "$(tr_msg "Reset Web Console login password (allows setting a new one via browser)? [y/N]: " "确认重置 Web 控制台登录密码（重置后打开浏览器即可重新设置新密码）？[y/N]: ")" confirm || return
+  if [[ ! "${confirm//[[:space:]]/}" =~ ^[Yy]$ ]]; then
+    return
+  fi
+
+  local gw_json
+  gw_json="$(agent_get "/v1/gateway" || true)"
+  if [[ -z "${gw_json}" ]] || ! command -v jq >/dev/null 2>&1; then
+    echo "${C_RED}$(tr_msg "Error: Unable to query sb-agent." "错误：无法连接 sb-agent。")${C_RESET}"
+    pause_enter
+    return
+  fi
+
+  local updated_gw
+  updated_gw="$(jq -c '.clash_web_password_hash = ""' <<<"${gw_json}")"
+  if agent_post "/v1/gateway/apply" "${updated_gw}" >/dev/null; then
+    echo "${C_GREEN}[OK] $(tr_msg "Web password cleared. Open the LAN Web URL in your browser to set a new password." "Web 登录密码已清空，请通过浏览器访问网关 IP 重新设置密码。")${C_RESET}"
+  else
+    echo "${C_RED}[ERROR] $(tr_msg "Failed to reset Web password." "重置 Web 密码失败。")${C_RESET}"
+  fi
+  pause_enter
+}
+
+open_root_shell() {
+  echo ""
+  local pw_hash=""
+  pw_hash="$(getent shadow root 2>/dev/null | cut -d: -f2 || true)"
+  if [[ -n "${pw_hash}" && "${pw_hash}" != "!"* && "${pw_hash}" != "*"* ]]; then
+    echo "$(tr_msg "Root password is enabled. Authenticating..." "已启用 Root 密码保护，请验证身份（输入 exit 返回控制台菜单）...")"
+    /bin/login root || true
+  else
+    echo "${C_YELLOW}$(tr_msg "Entering root shell (type 'exit' to return to PPGW Console Menu)..." "已进入 Root 终端（输入 exit 回车即可返回网关配置菜单）...")${C_RESET}"
+    HOME=/root /bin/bash --login || true
+  fi
+}
+
+confirm_power_action() {
+  local action="$1"
+  echo ""
+  local confirm=""
+  if [[ "${action}" == "reboot" ]]; then
+    read -r -p "$(tr_msg "Reboot gateway now? [y/N]: " "确认立即重启网关？[y/N]: ")" confirm || return
+    if [[ "${confirm//[[:space:]]/}" =~ ^[Yy]$ ]]; then
+      systemctl reboot
+      sleep 5
+    fi
+  else
+    read -r -p "$(tr_msg "Power off gateway now? [y/N]: " "确认立即关闭网关电源？[y/N]: ")" confirm || return
+    if [[ "${confirm//[[:space:]]/}" =~ ^[Yy]$ ]]; then
+      systemctl poweroff
+      sleep 5
+    fi
+  fi
+}
+
+trap '' INT QUIT TSTP
+
+while true; do
+  render_dashboard
+  choice=""
+  if ! read -r -p "$(tr_msg "Select option [1-8, Enter=Refresh]: " "请输入功能编号 [1-8, 直接回车刷新]: ")" choice; then
+    sleep 1
+    continue
+  fi
+  choice="${choice//[[:space:]]/}"
+  case "${choice}" in
+    1) configure_static_ip ;;
+    2) switch_to_dhcp ;;
+    ""|3|r|R) continue ;;
+    4) run_ping_test ;;
+    5) reset_web_password ;;
+    6) open_root_shell ;;
+    7) confirm_power_action "reboot" ;;
+    8) confirm_power_action "poweroff" ;;
+    q|Q)
+      # If invoked manually inside SSH / Web PTY, allow quitting cleanly; on tty1 respawn menu
+      if [[ "${TTY_DEV}" == /dev/pts/* ]]; then
+        exit 0
+      fi
+      ;;
+    *)
+      ;;
+  esac
+done
+

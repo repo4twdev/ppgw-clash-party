@@ -33,11 +33,7 @@ vi.mock('sysproxy-rs', () => ({
 }))
 
 vi.mock('../resolve/server', () => ({
-  startPacServer: vi.fn(),
-  startSubStoreBackendServer: vi.fn(),
-  startSubStoreFrontendServer: vi.fn(),
-  subStorePort: () => 0,
-  subStoreFrontendPort: () => 0
+  startPacServer: vi.fn()
 }))
 
 vi.mock('../sys/sysproxy', () => ({ triggerSysProxy: vi.fn() }))
@@ -71,7 +67,6 @@ function seedLegacyData(): void {
           useProxy: false,
           allowFixedInterval: false,
           autoUpdate: false,
-          substore: false,
           updated: 1
         }
       ]
@@ -158,11 +153,20 @@ describe('local migration', () => {
     expect(local.name).toBeTruthy()
   })
 
-  it('leaves a fresh standard install untouched', async () => {
+  it('provisions the default example profile on a fresh standard install', async () => {
     const { initBasic } = await import('./init')
     await initBasic()
     const profileConfig = yaml.parse(readFileSync(path.join(dataDir, 'profile.yaml'), 'utf-8'))
     expect(profileConfig.items.some((item: { id?: string }) => item.id === 'local')).toBe(false)
-    expect(profileConfig.current).toBeUndefined()
+    expect(profileConfig.items.some((item: { id?: string }) => item.id === 'default')).toBe(true)
+    expect(profileConfig.current).toBe('default')
+
+    const defaultProfileYaml = yaml.parse(
+      readFileSync(path.join(dataDir, 'profiles', 'default.yaml'), 'utf-8')
+    )
+    expect(Array.isArray(defaultProfileYaml['proxy-groups'])).toBe(true)
+    expect(defaultProfileYaml['proxy-groups'].length).toBeGreaterThan(0)
+    expect(Array.isArray(defaultProfileYaml.rules)).toBe(true)
+    expect(defaultProfileYaml.rules).toContain('MATCH,FINAL')
   })
 })

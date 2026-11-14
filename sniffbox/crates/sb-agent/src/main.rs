@@ -91,11 +91,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     env.ensure_dirs()?;
 
-    // Ensure initial ppgw.ini & nftables.conf exist on first boot
+    // Ensure initial systemd-networkd DHCP config exists on first boot, or reconcile persisted network config
+    if !env.network_json_path().exists() {
+        if let Err(e) = env.reset_dhcp() {
+            tracing::warn!(error = %e, "initial network DHCP bootstrap warning");
+        }
+    } else if !env.dry_run {
+        let persisted_net = env.load_network_config();
+        if let Err(e) = env.apply_network(persisted_net) {
+            tracing::warn!(error = %e, "boot network reconcile warning");
+        }
+    }
+
+    // Ensure initial ppgw.ini & nftables.conf exist on first boot, and reconcile on every live boot
     if !env.ppgw_ini_path().exists() {
         let default_gw = env.load_gateway_config();
         if let Err(e) = env.apply_gateway(default_gw) {
             tracing::warn!(error = %e, "initial gateway bootstrap warning");
+        }
+    } else if !env.dry_run {
+        let persisted_gw = env.load_gateway_config();
+        if let Err(e) = env.apply_gateway(persisted_gw) {
+            tracing::warn!(error = %e, "boot gateway reconcile warning");
         }
     }
 

@@ -1,0 +1,21 @@
+#!/bin/sh
+# PPGW x Clash Party Initramfs Installer Boot Hook (boot=ppgw-installer)
+
+mount_top() { :; }
+mount_premount() { :; }
+mount_bottom() { :; }
+
+mountroot() {
+  export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+  mkdir -p /run /tmp
+  while true; do
+    if command -v setsid >/dev/null 2>&1 && command -v cttyhack >/dev/null 2>&1; then
+      setsid cttyhack /bin/sh /usr/bin/ppgw-installer-tui && break
+    else
+      /bin/sh /usr/bin/ppgw-installer-tui </dev/console >/dev/console 2>&1 && break
+    fi
+    sleep 1
+  done
+  sync
+  reboot -f
+}

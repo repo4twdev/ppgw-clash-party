@@ -10,6 +10,14 @@ on:
         description: 'Appliance release version string'
         required: false
         default: '0.1.0'
+      formats:
+        description: 'Image formats to build (all, or comma-separated: img.gz,iso,qcow2,vmdk,vhdx,upd)'
+        required: false
+        default: 'all'
+      edition:
+        description: 'Appliance edition to build (kiosk, web, or both)'
+        required: false
+        default: 'both'
 
 permissions:
   contents: write
@@ -81,20 +89,39 @@ jobs:
         env:
           npm_config_arch: x64
           npm_config_target_arch: x64
+          BUILD_EDITION: ${{ github.ref_type == 'tag' && 'both' || inputs.edition || 'both' }}
         run: |
           node scripts/prepare.mjs --x64
           pnpm run typecheck
-          npx electron-vite build
-          npx electron-builder --linux dir --x64 --publish never -c.npmRebuild=false
+          if [[ "${BUILD_EDITION}" == "web" || "${BUILD_EDITION}" == "both" ]]; then
+            PPGW_WEB_ONLY=true npx electron-vite build
+            mkdir -p dist/linux-web/out dist/linux-web/resources/sidecar dist/linux-web/resources/files
+            docker run --rm node:24-bookworm cat /usr/local/bin/node > dist/linux-web/node
+            strip dist/linux-web/node || true
+            chmod 0755 dist/linux-web/node
+            cp -r out/main dist/linux-web/out/main
+            cp -r out/renderer dist/linux-web/out/renderer
+            cp -f extra/sidecar/mihomo-smart dist/linux-web/resources/sidecar/mihomo-smart
+            chmod 0755 dist/linux-web/resources/sidecar/mihomo-smart
+            ln -sfn mihomo-smart dist/linux-web/resources/sidecar/mihomo
+            ln -sfn mihomo-smart dist/linux-web/resources/sidecar/mihomo-alpha
+            cp -r extra/files/. dist/linux-web/resources/files/
+          fi
+          if [[ "${BUILD_EDITION}" == "kiosk" || "${BUILD_EDITION}" == "both" ]]; then
+            npx electron-vite build
+            npx electron-builder --linux dir --x64 --publish never -c.npmRebuild=false
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: clash-party-linux-unpacked
-          path: clash-party/dist/linux-unpacked
+          name: clash-party-dist
+          path: |
+            clash-party/dist/linux-unpacked
+            clash-party/dist/linux-web
           if-no-files-found: error
 
   build-appliance-images:
-    name: Package Debian 12 BIOS+UEFI Images (.img.gz / .qcow2 / .vmdk / .upd)
+    name: Package Debian 12 BIOS+UEFI Images (.img.gz / .iso / .qcow2 / .vmdk / .vhdx / .upd)
     needs: [build-rust, build-clash-party]
     runs-on: ubuntu-24.04
     steps:
@@ -106,17 +133,18 @@ jobs:
           name: rust-binaries-amd64
           path: sniffbox/target/release
 
-      - name: Download unpacked Clash Party Linux app
+      - name: Download unpacked Clash Party Linux bundles
         uses: actions/download-artifact@v4
         with:
-          name: clash-party-linux-unpacked
-          path: clash-party/dist/linux-unpacked
+          name: clash-party-dist
+          path: clash-party/dist
 
       - name: Restore executable permissions
         run: |
           chmod +x sniffbox/target/release/sniffbox sniffbox/target/release/sb-agent
           chmod +x clash-party/dist/linux-unpacked/mihomo-party clash-party/dist/linux-unpacked/clash-party 2>/dev/null || true
           chmod +x clash-party/dist/linux-unpacked/resources/sidecar/mihomo* 2>/dev/null || true
+          chmod +x clash-party/dist/linux-web/node clash-party/dist/linux-web/resources/sidecar/mihomo* 2>/dev/null || true
           chmod +x image-builder/scripts/*.sh
 
       - name: Reclaim runner disk space for OS image packaging
@@ -131,14 +159,27 @@ jobs:
       - name: Build SquashFS rootfs & multi-format appliance images
         env:
           VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '0.1.0' }}
+          BUILD_FORMATS: ${{ github.ref_type == 'tag' && 'all' || inputs.formats || 'all' }}
+          BUILD_EDITION: ${{ github.ref_type == 'tag' && 'both' || inputs.edition || 'both' }}
         run: |
           CLEAN_VER="${VERSION#v}"
           docker run --rm --privileged \
             -v /dev:/dev \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -e VERSION="${CLEAN_VER}" \
+            -e FORMATS="${BUILD_FORMATS}" \
+            -e BUILD_EDITION="${BUILD_EDITION}" \
             ppgw-appliance-builder \
-            /bin/bash -euxc "./image-builder/scripts/build-rootfs.sh && ./image-builder/scripts/build-images.sh"
+            /bin/bash -euxc '
+              if [[ "${BUILD_EDITION}" == "web" || "${BUILD_EDITION}" == "both" ]]; then
+                ./image-builder/scripts/build-rootfs.sh --edition web
+                ./image-builder/scripts/build-images.sh --edition web
+              fi
+              if [[ "${BUILD_EDITION}" == "kiosk" || "${BUILD_EDITION}" == "both" ]]; then
+                ./image-builder/scripts/build-rootfs.sh --edition kiosk
+                ./image-builder/scripts/build-images.sh --edition kiosk
+              fi
+            '
 
       - name: Upload Firmware Artifacts
         uses: actions/upload-artifact@v4
@@ -146,8 +187,10 @@ jobs:
           name: ppgw-clash-party-firmware
           path: |
             image-builder/dist/*.img.gz
+            image-builder/dist/*.iso
             image-builder/dist/*.qcow2
             image-builder/dist/*.vmdk
+            image-builder/dist/*.vhdx
             image-builder/dist/*.upd
             image-builder/dist/SHA256SUMS
 
@@ -157,7 +200,9 @@ jobs:
         with:
           files: |
             image-builder/dist/*.img.gz
+            image-builder/dist/*.iso
             image-builder/dist/*.qcow2
             image-builder/dist/*.vmdk
+            image-builder/dist/*.vhdx
             image-builder/dist/*.upd
             image-builder/dist/SHA256SUMS

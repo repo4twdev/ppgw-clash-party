@@ -15,6 +15,7 @@ interface ElectronAPI {
   ipcRenderer: SafeIpcRenderer
   process: {
     platform: NodeJS.Platform
+    isKiosk?: boolean
   }
 }
 

@@ -19,7 +19,6 @@ type SiderCardKey =
   | 'dns'
   | 'sniff'
   | 'log'
-  | 'substore'
   | 'network'
   | 'usage'
 type NetworkInfoCardKey = 'ip' | 'topology' | 'latency'
@@ -335,7 +334,6 @@ interface IAppConfig {
   resourceCardStatus?: CardStatus
   ruleCardStatus?: CardStatus
   sniffCardStatus?: CardStatus
-  substoreCardStatus?: CardStatus
   sysproxyCardStatus?: CardStatus
   tunCardStatus?: CardStatus
   usageCardStatus?: CardStatus
@@ -347,20 +345,12 @@ interface IAppConfig {
   gistAgeEncrypt?: boolean
   gistAgeRecipient?: string
   gistAgeSecretKey?: string
-  useSubStore: boolean
-  subStoreHost?: string
-  subStoreBackendSyncCron?: string
-  subStoreBackendDownloadCron?: string
-  subStoreBackendUploadCron?: string
   autoQuitWithoutCore?: boolean
   autoQuitWithoutCoreDelay?: number
   autoQuitWithoutCoreMode?: 'core' | 'tray'
-  useCustomSubStore?: boolean
-  useProxyInSubStore?: boolean
   pluginUseProxy?: boolean // 新装插件默认路由模式：true → proxy（安全保证降级），false → auto
   mihomoCpuPriority?: Priority
   coreStartupMode?: 'log' | 'post-up'
-  customSubStoreUrl?: string
   diffWorkDir?: boolean
   autoSetDNS?: boolean
   originDNS?: string
@@ -556,9 +546,16 @@ interface IMihomoConfig {
   authentication: string[]
   port?: number
   listeners?: Record<string, unknown>[]
-  proxies?: []
-  'proxy-groups'?: []
-  rules?: []
+  proxies?: Record<string, unknown>[]
+  'proxy-groups'?: Array<{
+    name: string
+    type?: string
+    proxies?: string[]
+    url?: string
+    use?: string[]
+    [key: string]: unknown
+  }>
+  rules?: string[]
   hosts?: { [key: string]: string | string[] }
   'geodata-mode'?: boolean
   'geo-auto-update'?: boolean
@@ -622,7 +619,6 @@ interface IProfileItem {
   override?: string[]
   useProxy?: boolean
   extra?: ISubscriptionUserInfo
-  substore?: boolean
   allowFixedInterval?: boolean
   autoUpdate?: boolean
   authToken?: string
@@ -630,13 +626,6 @@ interface IProfileItem {
   ageSecretKey?: string
   updateTimeout?: number
   pluginId?: string
-}
-
-interface ISubStoreSub {
-  name: string
-  displayName?: string
-  icon?: string
-  tag?: string[]
 }
 
 interface IPluginProvider {

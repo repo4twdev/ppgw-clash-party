@@ -57,15 +57,6 @@ import {
   convertMrsRuleset
 } from '../config'
 import {
-  startSubStoreFrontendServer,
-  startSubStoreBackendServer,
-  stopSubStoreFrontendServer,
-  stopSubStoreBackendServer,
-  downloadSubStore,
-  subStoreFrontendPort,
-  subStorePort
-} from '../resolve/server'
-import {
   quitWithoutCore,
   restartCore,
   checkTunPermissions,
@@ -126,7 +117,6 @@ import {
   resolveThemes,
   writeTheme
 } from '../resolve/theme'
-import { subStoreCollections, subStoreSubs } from '../core/subStoreApi'
 import { exportGistAgeSecretKey, generateGistAgeKeyPair, getGistUrl } from '../resolve/gistApi'
 import { startMonitor } from '../resolve/trafficMonitor'
 import { closeFloatingWindow, showContextMenu, showFloatingWindow } from '../resolve/floatingWindow'
@@ -173,7 +163,6 @@ import { getAppInfo } from './app-info'
 import { logDir, rulePath } from './dirs'
 import { installMihomoCore, getGitHubTags, clearVersionCache } from './github'
 import { atomicWriteFile } from './safeFile'
-import { startSubStoreServices } from './init'
 import {
   applianceFactoryReset,
   applianceGetAuthStatus,
@@ -186,7 +175,20 @@ import {
   sysnetGetConfig,
   sysnetResetDhcp
 } from '../gateway'
-import { KIOSK_INTERNAL_TOKEN } from '../webserver'
+import {
+  getActiveWebServerPort,
+  KIOSK_INTERNAL_TOKEN,
+  ptyClose,
+  ptyStart,
+  ptyWrite,
+  setElectronPtyEventSink
+} from '../webserver'
+
+setElectronPtyEventSink((channel, payload) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload)
+  }
+})
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AsyncFn = (...args: any[]) => Promise<any>
@@ -403,15 +405,6 @@ const asyncHandlers: Record<string, AsyncFn> = {
   reinitWebdavBackupScheduler: reinitScheduler,
   exportLocalBackup,
   importLocalBackup,
-  // SubStore
-  startSubStoreFrontendServer,
-  stopSubStoreFrontendServer,
-  startSubStoreBackendServer,
-  stopSubStoreBackendServer,
-  ensureSubStoreServices: startSubStoreServices,
-  downloadSubStore,
-  subStoreSubs,
-  subStoreCollections,
   // Theme
   resolveThemes,
   fetchThemes,
@@ -458,7 +451,10 @@ const asyncHandlers: Record<string, AsyncFn> = {
   applianceSetSsh,
   applianceGetAuthStatus,
   applianceSetWebPassword,
-  applianceFactoryReset
+  applianceFactoryReset,
+  ptyStart,
+  ptyWrite,
+  ptyClose
 }
 
 const syncHandlers: Record<string, SyncFn> = {
@@ -469,10 +465,8 @@ const syncHandlers: Record<string, SyncFn> = {
   setNativeTheme,
   getVersion: () => app.getVersion(),
   platform: () => process.platform,
-  subStorePort: () => subStorePort,
-  subStoreFrontendPort: () => subStoreFrontendPort,
   getKioskInternalToken: () => KIOSK_INTERNAL_TOKEN,
-  getWebServerPort: () => Number(process.env.PPGW_WEB_PORT || 80),
+  getWebServerPort: () => getActiveWebServerPort(),
   updateTrayIconImmediate,
   showMainWindow,
   closeMainWindow,

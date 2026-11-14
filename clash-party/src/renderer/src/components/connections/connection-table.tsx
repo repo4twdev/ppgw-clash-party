@@ -147,32 +147,32 @@ export const CONNECTION_TABLE_COLUMNS: ColumnConfig[] = [
   {
     key: 'uploadSpeed',
     labelKey: 'connections.uploadSpeed',
-    width: 110,
-    minWidth: 90,
+    width: 132,
+    minWidth: 112,
     getValue: (conn) => `${calcTraffic(conn.uploadSpeed || 0)}/s`,
     sortValue: (conn) => conn.uploadSpeed || 0
   },
   {
     key: 'downloadSpeed',
     labelKey: 'connections.downloadSpeed',
-    width: 110,
-    minWidth: 90,
+    width: 132,
+    minWidth: 112,
     getValue: (conn) => `${calcTraffic(conn.downloadSpeed || 0)}/s`,
     sortValue: (conn) => conn.downloadSpeed || 0
   },
   {
     key: 'upload',
     labelKey: 'connections.uploadAmount',
-    width: 100,
-    minWidth: 80,
+    width: 112,
+    minWidth: 96,
     getValue: (conn) => calcTraffic(conn.upload),
     sortValue: (conn) => conn.upload
   },
   {
     key: 'download',
     labelKey: 'connections.downloadAmount',
-    width: 100,
-    minWidth: 80,
+    width: 112,
+    minWidth: 96,
     getValue: (conn) => calcTraffic(conn.download),
     sortValue: (conn) => conn.download
   },
@@ -332,7 +332,7 @@ const ConnectionTable: React.FC<Props> = ({
                 >
                   <div className="flex items-center justify-between gap-1">
                     <button
-                      className="flex-1 text-left hover:text-foreground"
+                      className="flex-1 text-left whitespace-nowrap hover:text-foreground"
                       onClick={() => handleSort(col.key)}
                     >
                       {t(col.labelKey)}
@@ -373,7 +373,7 @@ const ConnectionTable: React.FC<Props> = ({
                   return (
                     <td
                       key={col.key}
-                      className="px-3 text-sm text-foreground truncate flag-emoji"
+                      className="px-3 text-sm text-foreground truncate whitespace-nowrap tabular-nums flag-emoji"
                       style={{ maxWidth: col.width }}
                       title={typeof value === 'string' ? value : ''}
                     >

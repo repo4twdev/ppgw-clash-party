@@ -1,0 +1,16 @@
+# Default first-boot DHCP configuration (managed & overwritten by sb-agent)
+[Match]
+Name=eth* en*
+
+[Link]
+ActivationPolicy=up
+RequiredForOnline=no
+
+[Network]
+ConfigureWithoutCarrier=yes
+IgnoreCarrierLoss=yes
+IPForward=yes
+DHCP=ipv4
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+

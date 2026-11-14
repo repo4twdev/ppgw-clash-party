@@ -16,7 +16,6 @@ const TunPage = createPreloadablePage(() => import('@renderer/pages/tun'))
 const ResourcesPage = createPreloadablePage(() => import('@renderer/pages/resources'))
 const DNSPage = createPreloadablePage(() => import('@renderer/pages/dns'))
 const SnifferPage = createPreloadablePage(() => import('@renderer/pages/sniffer'))
-const SubStorePage = createPreloadablePage(() => import('@renderer/pages/substore'))
 const TrafficPage = createPreloadablePage(() => import('@renderer/pages/traffic'))
 const GatewayPage = createPreloadablePage(() => import('@renderer/pages/gateway'))
 const SysnetPage = createPreloadablePage(() => import('@renderer/pages/sysnet'))
@@ -37,7 +36,6 @@ export const Tun = TunPage.Page
 export const Resources = ResourcesPage.Page
 export const DNS = DNSPage.Page
 export const Sniffer = SnifferPage.Page
-export const SubStore = SubStorePage.Page
 export const Traffic = TrafficPage.Page
 export const Gateway = GatewayPage.Page
 export const Sysnet = SysnetPage.Page
@@ -64,7 +62,6 @@ const remainingPageLoaders: Array<() => Promise<unknown>> = [
   ResourcesPage.preload,
   OverridePage.preload,
   LogsPage.preload,
-  SubStorePage.preload,
   NetworkPage.preload,
   TrafficPage.preload
 ]

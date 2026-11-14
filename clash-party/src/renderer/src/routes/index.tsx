@@ -17,7 +17,6 @@ import {
   SbWeb,
   Settings,
   Sniffer,
-  SubStore,
   Sysnet,
   Sysproxy,
   Traffic,
@@ -106,10 +105,6 @@ const routes = [
   {
     path: '/settings',
     element: <Settings />
-  },
-  {
-    path: '/substore',
-    element: <SubStore />
   },
   {
     path: '/traffic',

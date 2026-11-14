@@ -1,0 +1,732 @@
+#!/bin/sh
+# PPGW x Clash Party — Self-Contained Bare-Metal & VM System Installer TUI
+# Runs inside Debian 12 initramfs BusyBox ash (strict POSIX sh, pure ASCII output).
+
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+
+ESC="$(printf '\033')"
+C_RESET="${ESC}[0m"
+C_BOLD="${ESC}[1m"
+C_DIM="${ESC}[2m"
+C_RED="${ESC}[31m"
+C_GREEN="${ESC}[32m"
+C_YELLOW="${ESC}[33m"
+C_CYAN="${ESC}[36m"
+
+MEDIA_MNT="/run/ppgw-media"
+VENTOY_MNT="/run/ppgw-ventoy"
+VENTOY_LOOP=""
+INSTALL_SRC_DEV=""
+INSTALL_SRC_DISK=""
+EXPECTED_BUILD_ID=""
+AUTO_MODE=0
+IMG_PATH=""
+
+PPGW_EDITION="${PPGW_EDITION:-unknown}"
+PPGW_VERSION="${PPGW_VERSION:-0.1.0}"
+PPGW_BUILD_ID="${PPGW_BUILD_ID:-}"
+PPGW_IMAGE_FILE="${PPGW_IMAGE_FILE:-disk.img.gz}"
+PPGW_IMAGE_RAW_BYTES="${PPGW_IMAGE_RAW_BYTES:-3221225472}"
+PPGW_IMAGE_GZ_BYTES="${PPGW_IMAGE_GZ_BYTES:-0}"
+PPGW_IMAGE_GZ_SHA256="${PPGW_IMAGE_GZ_SHA256:-}"
+
+init_hardware() {
+  # Suppress kernel console noise over TUI
+  echo "1 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
+
+  for mod in \
+    isofs cdrom sr_mod vfat exfat loop \
+    sd_mod ahci ata_piix nvme \
+    virtio_pci virtio_blk virtio_scsi \
+    hv_vmbus hv_storvsc hv_utils hyperv_drm hyperv_keyboard hid_hyperv \
+    hid_generic usbhid vmw_pvscsi usb_storage uas \
+    mmc_block sdhci sdhci_pci sdhci_acpi; do
+    modprobe "$mod" 2>/dev/null || true
+  done
+
+  udevadm trigger --action=add 2>/dev/null || udevadm trigger 2>/dev/null || true
+  udevadm settle --timeout=8 2>/dev/null || sleep 2
+}
+
+parse_cmdline() {
+  for arg in $(cat /proc/cmdline 2>/dev/null); do
+    case "$arg" in
+      ppgw_build_id=*)
+        EXPECTED_BUILD_ID="${arg#ppgw_build_id=}"
+        ;;
+      ppgw_auto=1)
+        AUTO_MODE=1
+        ;;
+    esac
+  done
+}
+
+resolve_backing_disk() {
+  raw_dev="$1"
+  [ -n "$raw_dev" ] || return 0
+  real_dev="$(readlink -f "$raw_dev" 2>/dev/null || echo "$raw_dev")"
+  kname="${real_dev#/dev/}"
+
+  hop=0
+  while [ "$hop" -lt 8 ] && [ -d "/sys/class/block/${kname}/slaves" ]; do
+    slave="$(ls -1 "/sys/class/block/${kname}/slaves" 2>/dev/null | head -n1)"
+    [ -n "$slave" ] || break
+    kname="$slave"
+    hop=$((hop + 1))
+  done
+
+  if [ -f "/sys/class/block/${kname}/partition" ]; then
+    sys_node="$(readlink -f "/sys/class/block/${kname}" 2>/dev/null || true)"
+    if [ -n "$sys_node" ]; then
+      kname="$(basename "$(dirname "$sys_node")")"
+    fi
+  fi
+
+  printf '%s\n' "$kname"
+}
+
+check_manifest() {
+  mnt_dir="$1"
+  mfile="${mnt_dir}/ppgw-installer/manifest.env"
+  [ -f "$mfile" ] || return 1
+
+  found_id="$(sed -n 's/^PPGW_BUILD_ID=//p' "$mfile" | head -n1 | tr -d "\"'\r")"
+  if [ -n "$EXPECTED_BUILD_ID" ] && [ "$found_id" != "$EXPECTED_BUILD_ID" ]; then
+    return 1
+  fi
+
+  found_img="$(sed -n 's/^PPGW_IMAGE_FILE=//p' "$mfile" | head -n1 | tr -d "\"'\r")"
+  [ -n "$found_img" ] || found_img="disk.img.gz"
+  [ -s "${mnt_dir}/ppgw-installer/${found_img}" ] || return 1
+  return 0
+}
+
+load_manifest() {
+  . "${MEDIA_MNT}/ppgw-installer/manifest.env"
+  IMG_PATH="${MEDIA_MNT}/ppgw-installer/${PPGW_IMAGE_FILE:-disk.img.gz}"
+}
+
+cleanup_media() {
+  umount "$MEDIA_MNT" 2>/dev/null || umount -l "$MEDIA_MNT" 2>/dev/null || true
+  if [ -n "$VENTOY_LOOP" ]; then
+    losetup -d "$VENTOY_LOOP" 2>/dev/null || true
+    VENTOY_LOOP=""
+  fi
+  umount "$VENTOY_MNT" 2>/dev/null || umount -l "$VENTOY_MNT" 2>/dev/null || true
+}
+
+mount_installer_media() {
+  mkdir -p "$MEDIA_MNT" "$VENTOY_MNT"
+  cleanup_media
+
+  attempt=1
+  while [ "$attempt" -le 15 ]; do
+    udevadm settle --timeout=2 2>/dev/null || true
+
+    # Strategy A: Direct optical drive, hybrid USB stick, or Ventoy dm-mapper node
+    cand_list=""
+    for d in /dev/sr*; do
+      [ -b "$d" ] && cand_list="${cand_list} ${d}"
+    done
+    for d in /dev/mapper/*; do
+      case "$d" in
+        */control) continue ;;
+      esac
+      [ -b "$d" ] && cand_list="${cand_list} ${d}"
+    done
+    for p in $(awk 'NR>2 {print $4}' /proc/partitions 2>/dev/null); do
+      case "$p" in
+        loop*|ram*|zram*|fd*) continue ;;
+      esac
+      [ -b "/dev/${p}" ] && cand_list="${cand_list} /dev/${p}"
+    done
+
+    for dev in $cand_list; do
+      [ -b "$dev" ] || continue
+      if mount -t iso9660 -o ro "$dev" "$MEDIA_MNT" 2>/dev/null || mount -o ro "$dev" "$MEDIA_MNT" 2>/dev/null; then
+        if check_manifest "$MEDIA_MNT"; then
+          INSTALL_SRC_DEV="$dev"
+          INSTALL_SRC_DISK="$(resolve_backing_disk "$dev")"
+          load_manifest
+          return 0
+        fi
+        umount "$MEDIA_MNT" 2>/dev/null || true
+      fi
+    done
+
+    # Strategy B: Ventoy GRUB2 mode fallback (scan FAT/exFAT partitions for PPGW ISO files)
+    for p in $(awk 'NR>2 {print $4}' /proc/partitions 2>/dev/null); do
+      case "$p" in
+        loop*|ram*|zram*|sr*|fd*|dm-*) continue ;;
+      esac
+      pdev="/dev/${p}"
+      [ -b "$pdev" ] || continue
+      if mount -o ro "$pdev" "$VENTOY_MNT" 2>/dev/null \
+        || mount -t exfat -o ro "$pdev" "$VENTOY_MNT" 2>/dev/null \
+        || mount -t vfat -o ro "$pdev" "$VENTOY_MNT" 2>/dev/null; then
+        iso_matched=0
+        for iso_path in \
+          "${VENTOY_MNT}"/*ppgw*clash*party*.iso \
+          "${VENTOY_MNT}"/*/*ppgw*clash*party*.iso \
+          "${VENTOY_MNT}"/*.iso \
+          "${VENTOY_MNT}"/*/*.iso; do
+          [ -f "$iso_path" ] || continue
+          loop_dev="$(losetup -f 2>/dev/null || true)"
+          [ -n "$loop_dev" ] || continue
+          if losetup -r "$loop_dev" "$iso_path" 2>/dev/null; then
+            if mount -t iso9660 -o ro "$loop_dev" "$MEDIA_MNT" 2>/dev/null; then
+              if check_manifest "$MEDIA_MNT"; then
+                VENTOY_LOOP="$loop_dev"
+                INSTALL_SRC_DEV="${iso_path} (${pdev})"
+                INSTALL_SRC_DISK="$(resolve_backing_disk "$pdev")"
+                load_manifest
+                iso_matched=1
+                break
+              fi
+              umount "$MEDIA_MNT" 2>/dev/null || true
+            fi
+            losetup -d "$loop_dev" 2>/dev/null || true
+          fi
+        done
+        if [ "$iso_matched" -eq 1 ]; then
+          return 0
+        fi
+        umount "$VENTOY_MNT" 2>/dev/null || true
+      fi
+    done
+
+    printf "\r  Waiting for PPGW installer media (%d/15s)..." "$attempt"
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+
+  printf "\n"
+  return 1
+}
+
+ensure_media_mounted() {
+  if [ -n "$IMG_PATH" ] && [ -s "$IMG_PATH" ]; then
+    return 0
+  fi
+  mount_installer_media
+}
+
+scan_disks() {
+  DISK_LIST_FILE="/tmp/ppgw-disks.tsv"
+  : > "$DISK_LIST_FILE"
+
+  for blk in /sys/block/*; do
+    [ -e "$blk" ] || continue
+    d="$(basename "$blk")"
+    case "$d" in
+      loop*|ram*|zram*|sr*|fd*|dm-*|md*|nbd*|mmcblk*boot*|mmcblk*rpmb) continue ;;
+    esac
+
+    ro="$(cat "$blk/ro" 2>/dev/null || echo 0)"
+    [ "$ro" = "1" ] && continue
+
+    sectors="$(cat "$blk/size" 2>/dev/null || echo 0)"
+    [ -n "$sectors" ] || sectors=0
+    [ "$sectors" -gt 0 ] 2>/dev/null || continue
+
+    if [ -n "$INSTALL_SRC_DISK" ] && [ "$d" = "$INSTALL_SRC_DISK" ]; then
+      continue
+    fi
+
+    size_gib="$(awk -v s="$sectors" 'BEGIN { printf "%.1f GiB", (s * 512) / 1073741824 }')"
+    eligible="$(awk -v s="$sectors" -v raw="${PPGW_IMAGE_RAW_BYTES:-3221225472}" 'BEGIN { print ((s * 512) >= (raw + 67108864)) ? 1 : 0 }')"
+
+    sys_target="$(readlink -f "$blk" 2>/dev/null || readlink "$blk" 2>/dev/null || true)"
+    vendor="$(cat "$blk/device/vendor" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' || true)"
+    model="$(cat "$blk/device/model" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' || true)"
+    [ -n "$model" ] || model="$(cat "$blk/device/name" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' || true)"
+    dev_label="${vendor}${vendor:+ }${model}"
+    [ -n "$dev_label" ] || dev_label="Generic Disk"
+    dev_label="$(printf '%s' "$dev_label" | tr '|' '/')"
+
+    bus="SATA/SCSI"
+    case "${d}:${sys_target}:${vendor}:${model}" in
+      nvme*) bus="NVMe" ;;
+      vd*) bus="VirtIO" ;;
+      mmcblk*) bus="eMMC/SD" ;;
+      *"/usb"*) bus="USB" ;;
+      *"/vmbus/"*|*Msft*|*"Virtual HD"*|*Hyper-V*) bus="Hyper-V" ;;
+      *VMware*) bus="VMware" ;;
+      *QEMU*|*VIRTIO*) bus="VirtIO" ;;
+    esac
+
+    blkid_out="$(blkid /dev/"${d}"* 2>/dev/null || true)"
+    existing="$(printf '%s\n' "$blkid_out" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | awk '!seen[$0]++' | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+    if [ -z "$existing" ]; then
+      existing="$(printf '%s\n' "$blkid_out" | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p' | awk '!seen[$0]++' | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+    fi
+    [ -n "$existing" ] || existing="Empty / Unformatted"
+    existing="$(printf '%s' "$existing" | tr '|' '/')"
+
+    printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
+      "$d" "/dev/${d}" "$size_gib" "$sectors" "$bus" "$dev_label" "$existing" "$eligible" \
+      >> "$DISK_LIST_FILE"
+  done
+}
+
+refresh_pt() {
+  partprobe "$1" >/dev/null 2>&1 || partx -u "$1" >/dev/null 2>&1 || blockdev --rereadpt "$1" >/dev/null 2>&1 || true
+  udevadm settle --timeout=5 2>/dev/null || sleep 1
+}
+
+perform_install() {
+  target_disk="$1"
+  target_kname="$2"
+  target_sectors="$3"
+  install_mode="${4:-manual}"
+
+  echo ""
+  echo "${C_CYAN}============================================================================${C_RESET}"
+  echo "  ${C_BOLD}Installing PPGW x Clash Party (${PPGW_EDITION} v${PPGW_VERSION}) -> ${target_disk}${C_RESET}"
+  echo "${C_CYAN}============================================================================${C_RESET}"
+
+  if ! ensure_media_mounted; then
+    echo "  ${C_RED}[ERROR] Installer media unavailable.${C_RESET}"
+    return 1
+  fi
+
+  # 1. Unmount any active mounts on target disk
+  echo "  [1/4] Unmounting active partitions and wiping old partition tables..."
+  for pass in 1 2; do
+    while read -r mdev mpt _; do
+      case "$mdev" in
+        "${target_disk}"|"${target_disk}"[0-9]*|"${target_disk}p"[0-9]*)
+          umount -f "$mpt" 2>/dev/null || umount -l "$mpt" 2>/dev/null || true
+          ;;
+      esac
+    done < /proc/mounts
+  done
+
+  # 2. Wipe primary and backup GPT/MBR structures
+  sgdisk --zap-all "$target_disk" >/dev/null 2>&1 || true
+  dd if=/dev/zero of="$target_disk" bs=1M count=2 conv=fsync >/dev/null 2>&1 || true
+  if [ "$target_sectors" -gt 8192 ] 2>/dev/null; then
+    tail_seek=$((target_sectors - 4096))
+    dd if=/dev/zero of="$target_disk" bs=512 seek="$tail_seek" count=4096 conv=fsync >/dev/null 2>&1 || true
+  fi
+  sync
+
+  # 3. Stream compressed disk image with live progress
+  echo "  [2/4] Writing disk image to ${target_disk}..."
+  raw_bytes="${PPGW_IMAGE_RAW_BYTES:-3221225472}"
+  raw_mib="$(awk -v b="$raw_bytes" 'BEGIN { printf "%d", int(b / 1048576) }')"
+  rm -f /tmp/ppgw-gz.err
+  ( gzip -dc "$IMG_PATH" || echo 1 > /tmp/ppgw-gz.err ) | dd of="$target_disk" bs=4M conv=fsync 2>/dev/null &
+  dd_pid=$!
+
+  out_fd=""
+  while kill -0 "$dd_pid" 2>/dev/null; do
+    if [ -z "$out_fd" ] || [ "$(readlink "/proc/${dd_pid}/fd/${out_fd}" 2>/dev/null || true)" != "$target_disk" ]; then
+      out_fd=""
+      for fd_path in /proc/"${dd_pid}"/fd/*; do
+        if [ "$(readlink "$fd_path" 2>/dev/null || true)" = "$target_disk" ]; then
+          out_fd="$(basename "$fd_path")"
+          break
+        fi
+      done
+    fi
+
+    written=0
+    if [ -n "$out_fd" ] && [ -r "/proc/${dd_pid}/fdinfo/${out_fd}" ]; then
+      written="$(awk '/^pos:/ {print $2; exit}' "/proc/${dd_pid}/fdinfo/${out_fd}" 2>/dev/null || echo 0)"
+    fi
+    [ -n "$written" ] || written=0
+
+    prog_info="$(awk -v w="$written" -v t="$raw_bytes" 'BEGIN {
+      pct = (t > 0) ? int((w * 100) / t) : 0;
+      if (pct > 100) pct = 100;
+      wm = int(w / 1048576);
+      tm = int(t / 1048576);
+      bars = int(pct / 4);
+      b = "";
+      for (i = 0; i < 25; i++) b = b ((i < bars) ? "#" : "-");
+      printf "[%s] %3d%% (%d / %d MiB)", b, pct, wm, tm;
+    }')"
+    printf "\r        %s   " "$prog_info"
+    if command -v usleep >/dev/null 2>&1; then
+      usleep 500000 2>/dev/null || sleep 1
+    else
+      sleep 1
+    fi
+  done
+
+  wait "$dd_pid"
+  dd_rc=$?
+  if [ "$dd_rc" -ne 0 ] || [ -f /tmp/ppgw-gz.err ]; then
+    printf "\n"
+    echo "  ${C_RED}[ERROR] Failed writing disk image (dd_rc=${dd_rc}).${C_RESET}"
+    rm -f /tmp/ppgw-gz.err
+    return 1
+  fi
+  printf "\r        [#########################] 100%% (%d / %d MiB)   \n" "$raw_mib" "$raw_mib"
+  sync
+
+  # Preserve GRUB i386-pc MBR bootstrap code (bytes 0..439) across GPT/growpart operations
+  rm -f /tmp/ppgw-mbr-boot.bin
+  dd if="$target_disk" of=/tmp/ppgw-mbr-boot.bin bs=440 count=1 2>/dev/null || true
+
+  # 4. Relocate backup GPT, randomize disk GUID, expand partition 4, and preserve Protective MBR + GRUB boot.img
+  echo "  [3/4] Relocating GPT backup header and expanding PPGW_DATA partition..."
+  if ! sgdisk -e "$target_disk" >/dev/null 2>&1; then
+    echo "  ${C_RED}[ERROR] sgdisk -e failed on ${target_disk}.${C_RESET}"
+    rm -f /tmp/ppgw-mbr-boot.bin
+    return 1
+  fi
+  sgdisk -U R "$target_disk" >/dev/null 2>&1 || true
+  refresh_pt "$target_disk"
+
+  growpart "$target_disk" 4 >/dev/null 2>&1 || true
+
+  if [ -s /tmp/ppgw-mbr-boot.bin ]; then
+    dd if=/tmp/ppgw-mbr-boot.bin of="$target_disk" bs=440 count=1 conv=notrunc,fsync 2>/dev/null || true
+    rm -f /tmp/ppgw-mbr-boot.bin
+  fi
+  refresh_pt "$target_disk"
+
+  case "$target_disk" in
+    *[0-9]) p_pfx="${target_disk}p" ;;
+    *)      p_pfx="${target_disk}" ;;
+  esac
+  p3_dev="${p_pfx}3"
+  p4_dev="${p_pfx}4"
+
+  if [ ! -b "$p4_dev" ]; then
+    partx -a "$target_disk" >/dev/null 2>&1 || true
+    udevadm settle --timeout=5 2>/dev/null || sleep 1
+  fi
+
+  if [ ! -b "$p3_dev" ] || [ ! -b "$p4_dev" ]; then
+    echo "  ${C_RED}[ERROR] Partition nodes (${p3_dev}, ${p4_dev}) did not appear after write.${C_RESET}"
+    return 1
+  fi
+
+  echo "  [4/4] Checking and resizing PPGW_DATA ext4 filesystem (${p4_dev})..."
+  e2fsck -fy "$p4_dev" >/dev/null 2>&1 || true
+  if ! resize2fs "$p4_dev" >/dev/null 2>&1; then
+    echo "  ${C_YELLOW}[WARN] resize2fs reported non-zero on ${p4_dev}; initramfs will retry on first boot.${C_RESET}"
+  fi
+  sync
+
+  cleanup_media
+
+  echo ""
+  echo "  ${C_GREEN}${C_BOLD}[SUCCESS] PPGW x Clash Party installed to ${target_disk}!${C_RESET}"
+  echo "  ${C_GREEN}Installation media unmounted. You may remove the USB/ISO before booting.${C_RESET}"
+  echo ""
+
+  if [ "$install_mode" = "auto" ]; then
+    sec=3
+    while [ "$sec" -gt 0 ]; do
+      printf "\r  Rebooting automatically in %ds... " "$sec"
+      sleep 1
+      sec=$((sec - 1))
+    done
+    printf "\n"
+    sync
+    reboot -f
+  fi
+
+  return 0
+}
+
+verify_media_sha256() {
+  echo ""
+  if ! ensure_media_mounted; then
+    echo "  ${C_RED}[ERROR] Cannot access installer media.${C_RESET}"
+    return 1
+  fi
+  if [ -z "$PPGW_IMAGE_GZ_SHA256" ]; then
+    echo "  ${C_YELLOW}[WARN] No SHA-256 checksum recorded in manifest.env.${C_RESET}"
+    return 1
+  fi
+  echo "  Verifying SHA-256 of ${IMG_PATH}..."
+  actual_sha="$(sha256sum "$IMG_PATH" | awk '{print $1}')"
+  echo "    Expected : ${PPGW_IMAGE_GZ_SHA256}"
+  echo "    Actual   : ${actual_sha}"
+  if [ "$actual_sha" = "$PPGW_IMAGE_GZ_SHA256" ]; then
+    echo "  ${C_GREEN}[OK] Checksum verified! Installer image is intact.${C_RESET}"
+  else
+    echo "  ${C_RED}[ERROR] Checksum MISMATCH! Re-download or re-flash the ISO.${C_RESET}"
+  fi
+}
+
+render_header() {
+  clear 2>/dev/null || printf '\033c'
+  ed_desc="HDMI Kiosk + Web Gateway"
+  if [ "$PPGW_EDITION" = "web" ]; then
+    ed_desc="Web-Only Gateway (Headless)"
+  fi
+  boot_mode="Legacy BIOS"
+  if [ -d /sys/firmware/efi ]; then
+    boot_mode="UEFI x86_64"
+  fi
+
+  echo "${C_CYAN}============================================================================${C_RESET}"
+  echo "  ${C_BOLD}PPGW x Clash Party System Installer${C_RESET} — ${ed_desc} (v${PPGW_VERSION})"
+  echo "${C_CYAN}============================================================================${C_RESET}"
+  printf "  %-16s : %s\n" "Firmware Mode" "$boot_mode"
+  printf "  %-16s : %s\n" "Installer Media" "${INSTALL_SRC_DEV:-NOT FOUND}"
+  printf "  %-16s : %s\n" "Protected Disk" "${INSTALL_SRC_DISK:-None (Optical / RAM)}"
+  echo "${C_CYAN}----------------------------------------------------------------------------${C_RESET}"
+}
+
+try_auto_install() {
+  scan_disks
+  elig_count=0
+  only_kname=""
+  only_dev=""
+  only_size=""
+  only_sectors=""
+  only_bus=""
+  only_model=""
+
+  while IFS='|' read -r kname dpath size_gib sectors bus model existing eligible; do
+    [ -n "$kname" ] || continue
+    if [ "$eligible" = "1" ]; then
+      elig_count=$((elig_count + 1))
+      only_kname="$kname"
+      only_dev="$dpath"
+      only_size="$size_gib"
+      only_sectors="$sectors"
+      only_bus="$bus"
+      only_model="$model"
+    fi
+  done < "$DISK_LIST_FILE"
+
+  render_header
+  if [ "$elig_count" -ne 1 ]; then
+    echo "  ${C_YELLOW}[AUTO-INSTALL] Found ${elig_count} eligible target disk(s); requires exactly 1.${C_RESET}"
+    echo "  Switching to interactive disk selection menu..."
+    sleep 2
+    return 0
+  fi
+
+  echo "  ${C_YELLOW}${C_BOLD}[AUTO-INSTALL MODE] Single target disk detected:${C_RESET}"
+  echo "    Disk  : ${only_dev} (${only_size}, ${only_bus}, ${only_model})"
+  echo "    ${C_RED}WARNING: ALL DATA ON ${only_dev} WILL BE PERMANENTLY ERASED!${C_RESET}"
+  echo ""
+
+  has_read_timeout=0
+  ( read -r -t 1 _ </dev/null ) 2>/dev/null
+  if [ "$?" -ne 2 ]; then
+    has_read_timeout=1
+  fi
+
+  cancelled=0
+  sec=5
+  if [ "$has_read_timeout" -eq 1 ]; then
+    while [ "$sec" -gt 0 ]; do
+      printf "\r  Auto-installing in %ds — press [Enter] to cancel and open menu... " "$sec"
+      if read -r -t 1 _; then
+        cancelled=1
+        break
+      fi
+      sec=$((sec - 1))
+    done
+  else
+    while [ "$sec" -gt 0 ]; do
+      printf "\r  Auto-installing in %ds... " "$sec"
+      sleep 1
+      sec=$((sec - 1))
+    done
+  fi
+  printf "\n"
+
+  if [ "$cancelled" -eq 1 ]; then
+    echo "  Auto-install cancelled. Entering interactive menu..."
+    sleep 1
+    return 0
+  fi
+
+  perform_install "$only_dev" "$only_kname" "$only_sectors" "auto" || {
+    printf '%s' "  Press [Enter] to continue to manual menu... "
+    read -r _ || true
+  }
+}
+
+pause_prompt() {
+  echo ""
+  printf '%s' "  Press [Enter] to continue... "
+  read -r _ || true
+}
+
+main() {
+  init_hardware
+  parse_cmdline
+
+  if ! mount_installer_media; then
+    while true; do
+      render_header
+      echo "  ${C_RED}${C_BOLD}[ERROR] Could not locate PPGW installation media (/ppgw-installer/manifest.env).${C_RESET}"
+      echo ""
+      echo "  [r] Retry scanning optical / USB / Ventoy media"
+      echo "  [s] Open rescue /bin/sh shell"
+      echo "  [b] Reboot system"
+      echo "  [p] Power off system"
+      echo ""
+      printf '%s' "  Select [r/s/b/p]: "
+      read -r choice || choice=""
+      case "$choice" in
+        r|R|"")
+          udevadm trigger --action=add 2>/dev/null || true
+          if mount_installer_media; then
+            break
+          fi
+          ;;
+        s|S)
+          echo ""
+          echo "  Entering rescue shell (type 'exit' to return)..."
+          /bin/sh || true
+          ;;
+        b|B)
+          sync
+          reboot -f
+          ;;
+        p|P)
+          sync
+          poweroff -f
+          ;;
+      esac
+    done
+  fi
+
+  if [ "$AUTO_MODE" -eq 1 ]; then
+    try_auto_install
+  fi
+
+  while true; do
+    scan_disks
+    render_header
+
+    printf "  ${C_BOLD}%-4s %-14s %-10s %-10s %-20s %s${C_RESET}\n" \
+      "ID" "DEVICE" "SIZE" "BUS" "MODEL" "EXISTING"
+    echo "  --------------------------------------------------------------------------"
+
+    idx=0
+    if [ ! -s "$DISK_LIST_FILE" ]; then
+      echo "  ${C_YELLOW}(No writable target disks found. Check storage drivers or VM disk attachment.)${C_RESET}"
+    else
+      while IFS='|' read -r kname dpath size_gib sectors bus model existing eligible; do
+        [ -n "$kname" ] || continue
+        idx=$((idx + 1))
+        short_model="$(printf '%.19s' "$model")"
+        if [ "$eligible" = "1" ]; then
+          printf "  [${C_BOLD}%d${C_RESET}]  %-14s %-10s %-10s %-20s %s\n" \
+            "$idx" "$dpath" "$size_gib" "$bus" "$short_model" "$existing"
+        else
+          printf "  [${C_DIM}%d${C_RESET}]  %-14s %-10s %-10s %-20s ${C_RED}[TOO SMALL]${C_RESET} %s\n" \
+            "$idx" "$dpath" "$size_gib" "$bus" "$short_model" "$existing"
+        fi
+      done < "$DISK_LIST_FILE"
+    fi
+
+    echo "${C_CYAN}----------------------------------------------------------------------------${C_RESET}"
+    if [ "$idx" -gt 0 ]; then
+      echo "  [1-${idx}] Select target disk to install PPGW x Clash Party"
+    fi
+    echo "  [v]   Verify installer image SHA-256 checksum"
+    echo "  [r]   Rescan disks & partitions"
+    echo "  [s]   Open rescue shell (/bin/sh)"
+    echo "  [b]   Reboot system"
+    echo "  [p]   Power off system"
+    echo "${C_CYAN}============================================================================${C_RESET}"
+    printf '%s' "  Select option: "
+    read -r choice || choice=""
+
+    case "$choice" in
+      ""|r|R)
+        udevadm trigger --action=add 2>/dev/null || true
+        udevadm settle --timeout=4 2>/dev/null || sleep 1
+        ;;
+      v|V)
+        verify_media_sha256
+        pause_prompt
+        ;;
+      s|S)
+        echo ""
+        echo "  Entering rescue shell (type 'exit' to return to installer)..."
+        /bin/sh || true
+        ;;
+      b|B)
+        cleanup_media
+        sync
+        reboot -f
+        ;;
+      p|P)
+        cleanup_media
+        sync
+        poweroff -f
+        ;;
+      *[!0-9]*)
+        echo "  ${C_YELLOW}Invalid selection.${C_RESET}"
+        sleep 1
+        ;;
+      *)
+        if [ "$choice" -ge 1 ] 2>/dev/null && [ "$choice" -le "$idx" ] 2>/dev/null; then
+          sel_line="$(sed -n "${choice}p" "$DISK_LIST_FILE")"
+          sel_kname="$(printf '%s' "$sel_line" | cut -d'|' -f1)"
+          sel_dev="$(printf '%s' "$sel_line" | cut -d'|' -f2)"
+          sel_size="$(printf '%s' "$sel_line" | cut -d'|' -f3)"
+          sel_sectors="$(printf '%s' "$sel_line" | cut -d'|' -f4)"
+          sel_bus="$(printf '%s' "$sel_line" | cut -d'|' -f5)"
+          sel_model="$(printf '%s' "$sel_line" | cut -d'|' -f6)"
+          sel_existing="$(printf '%s' "$sel_line" | cut -d'|' -f7)"
+          sel_eligible="$(printf '%s' "$sel_line" | cut -d'|' -f8)"
+
+          if [ "$sel_eligible" != "1" ]; then
+            echo ""
+            echo "  ${C_RED}Error: ${sel_dev} (${sel_size}) is smaller than minimum required disk size (>3.1 GiB).${C_RESET}"
+            pause_prompt
+            continue
+          fi
+
+          echo ""
+          echo "  ${C_RED}${C_BOLD}!!! DESTRUCTIVE OPERATION WARNING !!!${C_RESET}"
+          echo "  Target Device : ${C_BOLD}${sel_dev}${C_RESET} (${sel_size}, ${sel_bus}, ${sel_model})"
+          echo "  Existing Data : ${sel_existing}"
+          echo "  ${C_YELLOW}All existing partitions and files on ${sel_dev} will be WIPED.${C_RESET}"
+          echo ""
+          printf '%s' "  Type 'yes' to erase ${sel_dev} and install PPGW: "
+          read -r confirm || confirm=""
+          case "$confirm" in
+            yes|YES)
+              if perform_install "$sel_dev" "$sel_kname" "$sel_sectors" "manual"; then
+                printf '%s' "  [Enter] = Reboot now | [p] = Power off | [m] = Return to menu: "
+                read -r post_act || post_act=""
+                case "$post_act" in
+                  p|P)
+                    sync
+                    poweroff -f
+                    ;;
+                  m|M)
+                    ensure_media_mounted || true
+                    ;;
+                  *)
+                    sync
+                    reboot -f
+                    ;;
+                esac
+              else
+                pause_prompt
+              fi
+              ;;
+            *)
+              echo "  Cancelled."
+              sleep 1
+              ;;
+          esac
+        else
+          echo "  ${C_YELLOW}Invalid selection.${C_RESET}"
+          sleep 1
+        fi
+        ;;
+    esac
+  done
+}
+
+main "$@"

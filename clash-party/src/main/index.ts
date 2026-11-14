@@ -18,7 +18,7 @@ import {
   initCoreWatcher
 } from './core/manager'
 import { createTray } from './resolve/tray'
-import { init, initBasic, safeShowErrorBox, startSubStoreServices } from './utils/init'
+import { init, initBasic, safeShowErrorBox } from './utils/init'
 import { initShortcut } from './resolve/shortcut'
 import { initProfileUpdater } from './core/profileUpdater'
 import { startMonitor } from './resolve/trafficMonitor'
@@ -118,10 +118,16 @@ initApp().catch((e) => {
 const isHeadlessAppliance =
   process.platform === 'linux' &&
   (process.env.PPGW_HEADLESS === '1' || (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY))
+const isKioskAppliance = process.platform === 'linux' && process.env.PPGW_KIOSK === '1'
 
 if (isHeadlessAppliance) {
   app.disableHardwareAcceleration()
   app.commandLine.appendSwitch('ozone-platform', 'headless')
+} else if (isKioskAppliance) {
+  // Force pure CPU X11 software presentation before app ready so Hyper-V hyperv_drm,
+  // KVM bochs-drm, VMware & VESA framebuffers never stall or black-screen on SwiftShader/GPU compositing.
+  app.disableHardwareAcceleration()
+  app.commandLine.appendSwitch('ozone-platform', 'x11')
 }
 
 setupPlatformSpecifics()
@@ -323,19 +329,30 @@ app
 
     registerIpcMainHandlers()
     const desiredWebPort = Number(process.env.PPGW_WEB_PORT || 80)
-    void startWebServer({ port: desiredWebPort, invokeIpc: invokeIpcHandler })
-      .then(() => mainLogger.info(`PPGW Web IPC gateway listening on :${desiredWebPort}`))
-      .catch(async (err: { code?: string }) => {
-        if (err?.code === 'EACCES' && desiredWebPort < 1024) {
-          process.env.PPGW_WEB_PORT = '18080'
-          await startWebServer({ port: 18080, invokeIpc: invokeIpcHandler }).catch((e2) =>
-            mainLogger.error('Fallback PPGW Web IPC gateway on :18080 failed', e2)
-          )
-          mainLogger.warn('Port 80 unavailable without CAP_NET_BIND_SERVICE; listening on :18080')
-        } else {
-          mainLogger.error('Failed to start PPGW Web IPC gateway', err)
+    void (async () => {
+      const candidates = [desiredWebPort, desiredWebPort, desiredWebPort, 18080, 0]
+      for (let i = 0; i < candidates.length; i++) {
+        const port = candidates[i]
+        try {
+          const srv = await startWebServer({ port, invokeIpc: invokeIpcHandler })
+          const bound = srv.address()
+          const actualPort = bound && typeof bound === 'object' ? bound.port : port
+          mainLogger.info(`PPGW Web IPC gateway listening on :${actualPort}`)
+          return
+        } catch (err) {
+          const code = (err as { code?: string })?.code
+          // Retry desired port briefly if headless fallback is still releasing :80 during Kiosk handoff
+          if (i < 2 && port === desiredWebPort && code === 'EADDRINUSE') {
+            await new Promise((r) => setTimeout(r, 400))
+            continue
+          }
+          if (code !== 'EACCES' && code !== 'EADDRINUSE') {
+            mainLogger.error(`Failed to start PPGW Web IPC gateway on :${port}`, err)
+            return
+          }
         }
-      })
+      }
+    })()
 
     void syncMcpServer(appConfig).catch((error) =>
       mainLogger.warn('Failed to start MCP server', error)
@@ -440,12 +457,6 @@ app
     const queuedLaunchTargets = pendingLaunchTargets
     pendingLaunchTargets = []
     queuedLaunchTargets.forEach(queueLaunchTarget)
-
-    void startupSafetyPromise
-      .then(async (canContinue) => {
-        if (canContinue) await startSubStoreServices()
-      })
-      .catch((e) => mainLogger.warn('Failed to start sub-store services', e))
 
     const { showFloatingWindow: showFloating = false, disableTray = false } = appConfig
     const uiTasks: Promise<void>[] = isHeadlessAppliance ? [] : [initShortcut()]

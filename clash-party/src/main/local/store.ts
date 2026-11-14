@@ -3,6 +3,7 @@ import { mkdir, readFile, rm } from 'fs/promises'
 import path from 'path'
 import { isDeepStrictEqual } from 'util'
 import { BrowserWindow } from 'electron'
+import { broadcastWebEvent } from '../webserver/eventBus'
 import { atomicWriteFile, WriteQueue } from '../utils/safeFile'
 import { parse, stringify } from '../utils/yaml'
 import {
@@ -152,6 +153,7 @@ export async function saveLocalState(state: LocalState): Promise<void> {
   for (const window of BrowserWindow.getAllWindows()) {
     window.webContents.send('controledMihomoConfigUpdated')
   }
+  broadcastWebEvent('controledMihomoConfigUpdated')
 }
 export async function compileAndWriteLocal(
   state: LocalState,
@@ -243,6 +245,11 @@ export async function commitLocalState(
         window.webContents.send('groupsUpdated')
         window.webContents.send('rulesUpdated')
       }
+    }
+    broadcastWebEvent('localConfigUpdated')
+    if (active) {
+      broadcastWebEvent('groupsUpdated')
+      broadcastWebEvent('rulesUpdated')
     }
     return result
   } catch (error) {

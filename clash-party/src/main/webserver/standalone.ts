@@ -13,7 +13,13 @@ import {
   sysnetResetDhcp
 } from '../gateway'
 import { DEFAULT_SIDER_ORDER } from '../../shared/appConfig'
-import { startWebServer } from './index'
+import {
+  getActiveWebServerPort,
+  ptyClose,
+  ptyStart,
+  ptyWrite,
+  startWebServer
+} from './index'
 
 const moduleDir =
   typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url))
@@ -26,8 +32,7 @@ const standaloneHandlers: Record<string, (...args: unknown[]) => Promise<unknown
     appTheme: 'dark',
     siderOrder: DEFAULT_SIDER_ORDER,
     siderWidth: 250,
-    useWindowFrame: false,
-    useSubStore: true
+    useWindowFrame: false
   }),
   patchAppConfig: () => undefined,
   getControledMihomoConfig: () => ({
@@ -48,6 +53,10 @@ const standaloneHandlers: Record<string, (...args: unknown[]) => Promise<unknown
   setTitleBarOverlay: () => undefined,
   isAlwaysOnTop: () => false,
   getKioskInternalToken: () => '',
+  getWebServerPort: () => getActiveWebServerPort(),
+  ptyStart: (sessionId) => ptyStart(String(sessionId || 'default')),
+  ptyWrite: (sessionId, data) => ptyWrite(String(sessionId || 'default'), String(data || '')),
+  ptyClose: (sessionId) => ptyClose(String(sessionId || 'default')),
   gatewayGetStatus: () => gatewayGetStatus(),
   gatewayGetConfig: () => gatewayGetConfig(),
   gatewayApplyConfig: (patch) => gatewayApplyConfig(patch as Record<string, unknown>),

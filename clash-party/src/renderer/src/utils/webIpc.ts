@@ -176,7 +176,8 @@ export function installWebIpcShim(): void {
       }
     },
     process: {
-      platform: 'linux' as NodeJS.Platform
+      platform: 'linux' as NodeJS.Platform,
+      isKiosk: false
     }
   }
 

@@ -26,8 +26,16 @@ import {
   verifyPassword
 } from '../gateway/auth'
 import { subscribeWebEvents } from './eventBus'
-import { handlePtyConnection } from './ptyServer'
-import { proxySbWebHttp, proxySbWebUpgrade } from './sbWebProxy'
+import {
+  handlePtyConnection,
+  ptyClose,
+  ptyStart,
+  ptyWrite,
+  setElectronPtyEventSink
+} from './ptyServer'
+import { checkSbWebHealth, proxySbWebHttp, proxySbWebUpgrade } from './sbWebProxy'
+
+export { ptyClose, ptyStart, ptyWrite, setElectronPtyEventSink }
 
 export type WebIpcInvoker = (channel: string, args: unknown[]) => Promise<unknown>
 
@@ -92,6 +100,11 @@ export interface StartWebServerOptions {
 }
 
 let activeServer: http.Server | null = null
+let activeWebPort: number | null = null
+
+export function getActiveWebServerPort(): number {
+  return activeWebPort ?? Number(process.env.PPGW_WEB_PORT || 80)
+}
 
 export async function startWebServer(options: StartWebServerOptions): Promise<http.Server> {
   if (activeServer) return activeServer
@@ -229,10 +242,31 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
     }
   })
 
-  // 4. Reverse proxy /sb-web -> loopback 127.0.0.1:17880
-  app.use('/sb-web', requireAuth, (req: Request, res: Response) => {
-    proxySbWebHttp(req, res)
+  // 4. Reverse proxy Sniffbox Telemetry (/ui, /sniffbox, /data, /upgrade/geo, /sb-web) -> loopback 127.0.0.1:17880
+  app.get('/api/sbweb/health', requireAuth, async (_req: Request, res: Response) => {
+    const health = await checkSbWebHealth()
+    res.json(health)
   })
+
+  app.use(
+    ['/sb-web', '/ui', '/sniffbox', '/data', '/upgrade/geo'],
+    requireAuth,
+    (req: Request, res: Response) => {
+      proxySbWebHttp(req, res)
+    }
+  )
+
+  app.use(
+    ['/configs', '/connections', '/proxies', '/group', '/providers', '/rules'],
+    requireAuth,
+    (req: Request, res: Response, next: NextFunction) => {
+      if (req.method === 'GET' && String(req.headers.accept || '').includes('text/html')) {
+        next()
+        return
+      }
+      proxySbWebHttp(req, res)
+    }
+  )
 
   // 5. Built React renderer static assets + SPA fallback
   if (existsSync(rendererDir)) {
@@ -340,7 +374,11 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
         return
       }
 
-      if (u.pathname.startsWith('/sb-web')) {
+      if (
+        u.pathname.startsWith('/sb-web') ||
+        u.pathname.startsWith('/ui') ||
+        u.pathname.startsWith('/sniffbox')
+      ) {
         proxySbWebUpgrade(req, socket, head)
         return
       }
@@ -367,6 +405,13 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
   })
 
   activeServer = server
+  const addr = server.address()
+  if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+    activeWebPort = addr.port
+    process.env.PPGW_WEB_PORT = String(addr.port)
+  } else {
+    activeWebPort = port
+  }
   return server
 }
 
@@ -374,5 +419,6 @@ export async function stopWebServer(): Promise<void> {
   if (!activeServer) return
   const srv = activeServer
   activeServer = null
+  activeWebPort = null
   await new Promise<void>((resolve) => srv.close(() => resolve()))
 }

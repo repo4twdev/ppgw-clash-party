@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   Button,
   Card,
@@ -17,7 +18,8 @@ import {
   IoFlashOutline,
   IoRefreshOutline,
   IoSaveOutline,
-  IoShieldCheckmarkOutline
+  IoShieldCheckmarkOutline,
+  IoWarningOutline
 } from 'react-icons/io5'
 import BasePage from '@renderer/components/base/base-page'
 import SettingCard from '@renderer/components/base/base-setting-card'
@@ -33,6 +35,7 @@ import {
 } from '../../../shared/gateway'
 
 const GatewayPage: React.FC = () => {
+  const navigate = useNavigate()
   const [savedConfig, setSavedConfig] = useState<IGatewayConfig>(DEFAULT_GATEWAY_CONFIG)
   const [form, setForm] = useState<IGatewayConfig>(DEFAULT_GATEWAY_CONFIG)
   const [directDomainsText, setDirectDomainsText] = useState('')
@@ -57,6 +60,12 @@ const GatewayPage: React.FC = () => {
 
   useEffect(() => {
     void loadData()
+    const timer = window.setInterval(() => {
+      void gatewayGetStatus()
+        .then((st) => setStatus(st))
+        .catch(() => {})
+    }, 4000)
+    return () => window.clearInterval(timer)
   }, [loadData])
 
   const requiresColdRestart = useMemo(() => {
@@ -145,6 +154,34 @@ const GatewayPage: React.FC = () => {
         </div>
       }
     >
+      {/* No-DHCP / Unassigned IPv4 Quick Setup Banner */}
+      {status && !status.active_ipv4 && (
+        <Card className="m-2 border border-warning/50 bg-warning/10">
+          <CardBody className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3">
+            <div className="flex items-center gap-3">
+              <IoWarningOutline className="text-warning text-2xl shrink-0" />
+              <div>
+                <div className="font-bold text-sm text-warning-700 dark:text-warning">
+                  当前网卡尚未获取到 IPv4 地址（无 DHCP 或尚未设置静态 IP）
+                </div>
+                <p className="text-xs text-foreground-600 mt-0.5">
+                  若当前虚拟交换机/局域网无 DHCP 服务，请点击右侧按钮进入「系统网络与多网口管理」手动指定静态 IP、网关与 DNS。
+                </p>
+              </div>
+            </div>
+            <Button
+              size="sm"
+              color="warning"
+              variant="solid"
+              className="shrink-0 font-semibold"
+              onPress={() => navigate('/sysnet')}
+            >
+              前往手动配置静态 IP
+            </Button>
+          </CardBody>
+        </Card>
+      )}
+
       {/* Top Engine Status Banner */}
       <Card className="m-2 border border-default-200/60">
         <CardBody className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3">

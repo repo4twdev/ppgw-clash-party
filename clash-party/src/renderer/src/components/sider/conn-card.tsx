@@ -251,10 +251,10 @@ const ConnCard: React.FC<Props> = (props) => {
               </div>
             )}
             <CardBody className="pb-1 pt-0 px-0">
-              <div className="flex justify-between">
+              <div className="flex items-center justify-between gap-1">
                 <Button
                   isIconOnly
-                  className="bg-transparent pointer-events-none"
+                  className="bg-transparent pointer-events-none shrink-0"
                   variant="flat"
                   color="default"
                 >
@@ -264,15 +264,19 @@ const ConnCard: React.FC<Props> = (props) => {
                   />
                 </Button>
                 <div
-                  className={`p-2 w-full ${match ? 'text-primary-foreground' : 'text-foreground'} `}
+                  className={`py-2 pr-2 pl-1 min-w-0 flex-1 ${match ? 'text-primary-foreground' : 'text-foreground'}`}
                 >
-                  <div className="flex justify-between">
-                    <div className="w-full text-right mr-2">{calcTraffic(upload)}/s</div>
-                    <FaCircleArrowUp className="h-[24px] leading-[24px]" />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <div className="whitespace-nowrap tabular-nums text-xs leading-6 text-right">
+                      {calcTraffic(upload)}/s
+                    </div>
+                    <FaCircleArrowUp className="h-[18px] w-[18px] shrink-0" />
                   </div>
-                  <div className="flex justify-between">
-                    <div className="w-full text-right mr-2">{calcTraffic(download)}/s</div>
-                    <FaCircleArrowDown className="h-[24px] leading-[24px]" />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <div className="whitespace-nowrap tabular-nums text-xs leading-6 text-right">
+                      {calcTraffic(download)}/s
+                    </div>
+                    <FaCircleArrowDown className="h-[18px] w-[18px] shrink-0" />
                   </div>
                 </div>
               </div>

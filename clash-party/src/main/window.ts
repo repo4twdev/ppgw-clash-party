@@ -178,6 +178,7 @@ async function createWindowWithRecovery(): Promise<void> {
 }
 
 async function createWindowInternal(): Promise<void> {
+  const isKiosk = process.env.PPGW_KIOSK === '1'
   const {
     useWindowFrame = false,
     silentStart = false,
@@ -199,13 +200,16 @@ async function createWindowInternal(): Promise<void> {
     y: savedState.y,
     show: false,
     frame: useWindowFrame,
+    closable: !isKiosk,
+    minimizable: !isKiosk,
     fullscreenable: false,
     titleBarStyle: useWindowFrame ? 'default' : 'hidden',
-    titleBarOverlay: useWindowFrame
-      ? false
-      : {
-          height: 47
-        },
+    titleBarOverlay:
+      useWindowFrame || isKiosk
+        ? false
+        : {
+            height: 47
+          },
     autoHideMenuBar: true,
     // Win 显式指定 icon，避免异常/恢复路径下任务栏与窗口图标依赖默认 exe
     ...(process.platform === 'linux' || process.platform === 'win32' ? { icon: icon } : {}),
@@ -217,7 +221,7 @@ async function createWindowInternal(): Promise<void> {
     }
   })
 
-  if (savedState.isMaximized && !silentStart) {
+  if (isKiosk || (savedState.isMaximized && !silentStart)) {
     mainWindow.maximize()
   }
 
@@ -229,9 +233,20 @@ async function createWindowInternal(): Promise<void> {
 
   const initialContentPromise = waitForInitialContent(mainWindow)
 
-  // 加载失败自动重试；createWindow 不再 await load，避免阻塞内容就绪门控
-  mainWindow.webContents.on('did-fail-load', () => {
-    mainWindow?.webContents.reload()
+  // 仅主框架加载失败时有限次重试；忽略 iframe 子框架加载失败和 ERR_ABORTED(-3)，避免子页面不可达触发整页死循环刷新
+  let mainFrameRetryCount = 0
+  mainWindow.webContents.on('did-finish-load', () => {
+    mainFrameRetryCount = 0
+  })
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, _validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return
+    if (mainFrameRetryCount >= 3) return
+    mainFrameRetryCount += 1
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.reload()
+      }
+    }, 500)
   })
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
@@ -243,14 +258,17 @@ async function createWindowInternal(): Promise<void> {
   await initialContentPromise
   if (!mainWindow || mainWindow.isDestroyed()) return
 
-  if (autoQuitWithoutCore && !mainWindow.isVisible()) {
+  if (!isKiosk && autoQuitWithoutCore && !mainWindow.isVisible()) {
     scheduleQuitWithoutCore(autoQuitWithoutCoreDelay, autoQuitWithoutCoreMode)
   }
 
-  // 开发模式下始终显示窗口
-  if (!silentStart || is.dev) {
+  // 开发模式或本地 Kiosk 模式下始终显示窗口
+  if (isKiosk || !silentStart || is.dev) {
     clearQuitTimeout()
     mainWindow.show()
+    if (isKiosk) {
+      mainWindow.maximize()
+    }
     mainWindow.focusOnWebView()
   }
 }
@@ -341,6 +359,10 @@ function setupWindowEvents(window: BrowserWindow): void {
     saveWindowState(window) // 关窗前兜底（#1954）
 
     event.preventDefault()
+    // Openbox Kiosk 无系统托盘，禁止隐藏主窗口导致黑屏仅剩鼠标指针
+    if (process.env.PPGW_KIOSK === '1') {
+      return
+    }
     window.hide()
 
     const {

@@ -1,16 +1,10 @@
-import { mkdir, rm, readdir, cp, stat, rename } from 'fs/promises'
+import { mkdir, rm, readdir, cp, stat, rename, readFile } from 'fs/promises'
 import { existsSync } from 'fs'
 import { exec, execFile } from 'child_process'
 import { promisify } from 'util'
 import path from 'path'
 import { app, dialog } from 'electron'
-import {
-  startPacServer,
-  startSubStoreBackendServer,
-  startSubStoreFrontendServer,
-  subStorePort,
-  subStoreFrontendPort
-} from '../resolve/server'
+import { startPacServer } from '../resolve/server'
 import { triggerSysProxy } from '../sys/sysproxy'
 import {
   getAppConfig,
@@ -27,8 +21,9 @@ import {
   getDefaultMihomoTunDevice
 } from '../../shared/appConfig'
 import { LEGACY_SIMPLE_PROFILE_ID, LOCAL_PROFILE_ID } from '../../shared/local-config'
-import { stringify } from './yaml'
+import { parse, stringify } from './yaml'
 import {
+  DEFAULT_EXAMPLE_PROFILE_ITEM,
   defaultConfig,
   defaultControledMihomoConfig,
   defaultOverrideConfig,
@@ -49,7 +44,6 @@ import {
   profilesDir,
   resourcesFilesDir,
   rulesDir,
-  subStoreDir,
   themesDir,
   localConfigPath
 } from './dirs'
@@ -60,13 +54,7 @@ let isInitBasicCompleted = false
 let isRuntimeFilesCompleted = false
 let initBasicPromise: Promise<void> | null = null
 let runtimeFilesPromise: Promise<void> | null = null
-let subStoreServicesPromise: Promise<SubStoreServicePorts> | null = null
-let subStoreServicesStarted = false
-
-interface SubStoreServicePorts {
-  backendPort?: number
-  frontendPort?: number
-}
+let legacyEmptyDefaultProfileDetected = false
 
 export function safeShowErrorBox(titleKey: string, message: string): void {
   let title: string
@@ -124,8 +112,7 @@ async function initDirs(): Promise<void> {
     rulesDir(),
     mihomoWorkDir(),
     logDir(),
-    mihomoTestDir(),
-    subStoreDir()
+    mihomoTestDir()
   ]
 
   await Promise.all(
@@ -138,6 +125,23 @@ async function initDirs(): Promise<void> {
 }
 
 async function initConfig(): Promise<void> {
+  legacyEmptyDefaultProfileDetected = false
+  if (existsSync(profileConfigPath()) && existsSync(profilePath('default'))) {
+    try {
+      const parsedDefault = parse(await readFile(profilePath('default'), 'utf-8')) as
+        | Partial<IMihomoConfig>
+        | undefined
+      const hasRules = Array.isArray(parsedDefault?.rules) && parsedDefault.rules.length > 0
+      const hasGroups =
+        Array.isArray(parsedDefault?.['proxy-groups']) && parsedDefault['proxy-groups'].length > 0
+      const hasProxies = Array.isArray(parsedDefault?.proxies) && parsedDefault.proxies.length > 0
+      if (!hasRules && !hasGroups && !hasProxies) {
+        legacyEmptyDefaultProfileDetected = true
+      }
+    } catch {
+      // ignore malformed legacy default.yaml
+    }
+  }
   const legacyStatePath = path.join(dataDir(), 'simple-config.yaml')
   if (existsSync(legacyStatePath) && !existsSync(localConfigPath())) {
     await rename(legacyStatePath, localConfigPath())
@@ -271,14 +275,6 @@ async function initFiles(): Promise<void> {
     {
       name: 'Model.bin',
       targetDirs: [mihomoWorkDir(), mihomoTestDir()]
-    },
-    {
-      name: 'sub-store.bundle.cjs',
-      targetDirs: [mihomoWorkDir()]
-    },
-    {
-      name: 'sub-store-frontend',
-      targetDirs: [mihomoWorkDir()]
     }
   ]
 
@@ -326,24 +322,18 @@ async function cleanup(): Promise<void> {
   await Promise.all([...cacheCleanup, ...logCleanup])
 }
 
-async function migrateSubStoreFiles(): Promise<void> {
-  const oldJsPath = path.join(mihomoWorkDir(), 'sub-store.bundle.js')
-  const newCjsPath = path.join(mihomoWorkDir(), 'sub-store.bundle.cjs')
-
-  if (existsSync(oldJsPath) && !existsSync(newCjsPath)) {
-    try {
-      await rename(oldJsPath, newCjsPath)
-    } catch (error) {
-      await initLogger.error('Failed to rename sub-store.bundle.js to sub-store.bundle.cjs', error)
-    }
-  }
-}
-
-// 迁移：添加 substore 到侧边栏
+// 迁移：从侧边栏移除已废弃的 substore
 async function migrateSiderOrder(): Promise<void> {
-  const { siderOrder = [], useSubStore = true } = await getAppConfig()
-  if (useSubStore && !siderOrder.includes('substore')) {
-    await patchAppConfig({ siderOrder: [...siderOrder, 'substore'] })
+  const { siderOrder = [], lastSelectedSiderCard } = await getAppConfig()
+  const patch: Partial<IAppConfig> = {}
+  if (siderOrder.includes('substore')) {
+    patch.siderOrder = siderOrder.filter((item) => item !== 'substore')
+  }
+  if ((lastSelectedSiderCard as string | undefined) === 'substore') {
+    patch.lastSelectedSiderCard = 'profile'
+  }
+  if (Object.keys(patch).length > 0) {
+    await patchAppConfig(patch)
   }
 }
 
@@ -461,6 +451,21 @@ async function migrateLocalMode(): Promise<void> {
   }
 }
 
+// 迁移：为未配置过任何 Profile 的旧实例升级默认示例配置
+async function migrateDefaultProfile(): Promise<void> {
+  if (!legacyEmptyDefaultProfileDetected) return
+  const { getProfileConfig, updateProfileConfig } = await import('../config/profile')
+  const config = await getProfileConfig(true)
+  await atomicWriteFile(profilePath('default'), stringify(defaultProfile))
+  if (config.items.length === 0) {
+    await updateProfileConfig((cfg) => {
+      cfg.items = [{ ...DEFAULT_EXAMPLE_PROFILE_ITEM }]
+      cfg.current = 'default'
+      return cfg
+    })
+  }
+}
+
 async function migration(): Promise<void> {
   await Promise.all([
     migrateSiderOrder(),
@@ -471,9 +476,12 @@ async function migration(): Promise<void> {
     migrateMihomoConfig()
   ])
   await migrateLocalMode()
+  await migrateDefaultProfile()
 }
 
 function initDeeplink(): void {
+  if (process.env.PPGW_KIOSK === '1' || process.env.PPGW_HEADLESS === '1') return
+
   if (process.defaultApp) {
     if (process.argv.length >= 2) {
       app.setAsDefaultProtocolClient('clash', process.execPath, [path.resolve(process.argv[1])])
@@ -493,7 +501,6 @@ export async function initBasic(): Promise<void> {
     await initDirs()
     await initConfig()
     await migration()
-    await migrateSubStoreFiles()
 
     isInitBasicCompleted = true
   })()
@@ -524,48 +531,28 @@ export async function ensureRuntimeFiles(): Promise<void> {
 }
 
 export async function init(): Promise<void> {
+  const isApplianceMode = process.env.PPGW_KIOSK === '1' || process.env.PPGW_HEADLESS === '1'
   const { sysProxy } = await getAppConfig()
 
   initResumeRecovery()
 
-  const initTasks: Promise<void>[] = [ensureRuntimeFiles(), startSSIDCheck()]
-
-  initTasks.push(
-    (async (): Promise<void> => {
-      try {
-        if (sysProxy.enable) {
-          await startPacServer()
+  const initTasks: Promise<void>[] = [ensureRuntimeFiles()]
+  if (!isApplianceMode) {
+    initTasks.push(startSSIDCheck())
+    initTasks.push(
+      (async (): Promise<void> => {
+        try {
+          if (sysProxy.enable) {
+            await startPacServer()
+          }
+          await triggerSysProxy(sysProxy.enable)
+        } catch {
+          // ignore
         }
-        await triggerSysProxy(sysProxy.enable)
-      } catch {
-        // ignore
-      }
-    })()
-  )
+      })()
+    )
+  }
 
   await Promise.all(initTasks)
   initDeeplink()
-}
-
-export async function startSubStoreServices(): Promise<SubStoreServicePorts> {
-  if (subStoreServicesStarted) {
-    return { backendPort: subStorePort, frontendPort: subStoreFrontendPort }
-  }
-  if (subStoreServicesPromise) return subStoreServicesPromise
-
-  subStoreServicesPromise = (async () => {
-    await ensureRuntimeFiles()
-    await Promise.all([startSubStoreFrontendServer(), startSubStoreBackendServer()])
-    subStoreServicesStarted = true
-    return {
-      backendPort: subStorePort,
-      frontendPort: subStoreFrontendPort
-    }
-  })()
-
-  try {
-    return await subStoreServicesPromise
-  } finally {
-    subStoreServicesPromise = null
-  }
 }

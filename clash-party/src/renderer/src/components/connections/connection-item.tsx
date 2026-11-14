@@ -128,6 +128,7 @@ const ConnectionItemComponent: React.FC<Props> = ({
             <CardFooter className="pt-2">
               <div className="flex gap-1 overflow-x-auto no-scrollbar">
                 <Chip
+                  className="shrink-0 whitespace-nowrap"
                   color={info.isActive ? 'primary' : 'danger'}
                   size="sm"
                   radius="sm"
@@ -136,18 +137,29 @@ const ConnectionItemComponent: React.FC<Props> = ({
                   {info.metadata.type}({info.metadata.network.toUpperCase()})
                 </Chip>
                 <Chip
-                  className="flag-emoji whitespace-nowrap overflow-hidden"
+                  className="shrink-0 flag-emoji whitespace-nowrap overflow-hidden"
                   size="sm"
                   radius="sm"
                   variant="bordered"
                 >
                   {info.chains[0]}
                 </Chip>
-                <Chip size="sm" radius="sm" variant="bordered">
+                <Chip
+                  className="shrink-0 whitespace-nowrap tabular-nums"
+                  size="sm"
+                  radius="sm"
+                  variant="bordered"
+                >
                   ↑ {uploadTraffic} ↓ {downloadTraffic}
                 </Chip>
                 {hasSpeed && (
-                  <Chip color="primary" size="sm" radius="sm" variant="bordered">
+                  <Chip
+                    className="shrink-0 whitespace-nowrap tabular-nums"
+                    color="primary"
+                    size="sm"
+                    radius="sm"
+                    variant="bordered"
+                  >
                     ↑ {uploadSpeed || '0 B'}/s ↓ {downloadSpeed || '0 B'}/s
                   </Chip>
                 )}

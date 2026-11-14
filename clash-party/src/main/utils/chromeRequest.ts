@@ -1,3 +1,4 @@
+import axios from 'axios'
 import { net, session } from 'electron'
 
 export interface RequestOptions {
@@ -45,14 +46,99 @@ async function getProxySession(proxyUrl: string): Promise<Electron.Session> {
   return proxySession
 }
 
+async function requestViaNode<T = unknown>(
+  url: string,
+  options: RequestOptions = {}
+): Promise<Response<T>> {
+  const {
+    method = 'GET',
+    headers = {},
+    body,
+    proxy,
+    timeout = 30000,
+    responseType = 'text',
+    followRedirect = true,
+    maxRedirects = 20,
+    onProgress
+  } = options
+
+  const axiosProxy = proxy
+    ? {
+        protocol: proxy.protocol === 'socks5' ? 'http' : proxy.protocol,
+        host: proxy.host,
+        port: proxy.port
+      }
+    : (false as const)
+
+  const res = await axios.request<ArrayBuffer>({
+    url,
+    method,
+    headers,
+    data: body,
+    timeout,
+    proxy: axiosProxy,
+    responseType: 'arraybuffer',
+    maxRedirects: followRedirect ? maxRedirects : 0,
+    validateStatus: () => true,
+    onDownloadProgress: onProgress
+      ? (ev) => {
+          if (ev.total && ev.total > 0) {
+            onProgress(ev.loaded, ev.total)
+          }
+        }
+      : undefined
+  })
+
+  const responseHeaders: Record<string, string> = {}
+  for (const [k, v] of Object.entries(res.headers || {})) {
+    if (typeof v === 'string') {
+      responseHeaders[k.toLowerCase()] = v
+    } else if (Array.isArray(v)) {
+      responseHeaders[k.toLowerCase()] = v.join(', ')
+    } else if (v !== undefined && v !== null) {
+      responseHeaders[k.toLowerCase()] = String(v)
+    }
+  }
+
+  const buffer = Buffer.from(res.data)
+  let data: unknown
+  try {
+    switch (responseType) {
+      case 'json':
+        data = JSON.parse(buffer.toString('utf-8'))
+        break
+      case 'arraybuffer':
+        data = buffer
+        break
+      case 'text':
+      default:
+        data = buffer.toString('utf-8')
+    }
+  } catch (error: unknown) {
+    throw new Error(`Failed to parse response: ${String(error)}`)
+  }
+
+  return {
+    data: data as T,
+    status: res.status,
+    statusText: res.statusText || '',
+    headers: responseHeaders,
+    url
+  }
+}
+
 /**
- * Make HTTP request using Chromium's network stack (via electron.net)
- * This provides better compatibility, HTTP/2 support, and system certificate integration
+ * Make HTTP request using Chromium's network stack (via electron.net),
+ * falling back to Node/Axios in pure-Node headless builds.
  */
 export async function request<T = unknown>(
   url: string,
   options: RequestOptions = {}
 ): Promise<Response<T>> {
+  if (process.env.PPGW_PURE_NODE === '1' || typeof net?.request !== 'function') {
+    return requestViaNode<T>(url, options)
+  }
+
   const {
     method = 'GET',
     headers = {},

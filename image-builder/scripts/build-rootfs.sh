@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # PPGW x Clash Party Appliance — Debian 12 Bookworm Rootfs & SquashFS Builder
+# Supports EDITION=kiosk (default, X11 + Openbox + Electron) and EDITION=web (Pure-Node + HDMI Console TUI).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,47 +10,109 @@ REPO_ROOT="$(cd "${BUILDER_DIR}/.." && pwd)"
 WORK_DIR="${WORK_DIR:-${BUILDER_DIR}/work}"
 ROOTFS_DIR="${WORK_DIR}/rootfs"
 OUT_DIR="${OUT_DIR:-${BUILDER_DIR}/dist}"
+CACHE_DIR="${CACHE_DIR:-${BUILDER_DIR}/.cache}"
 DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 MIHOMO_VERSION="${MIHOMO_VERSION:-v1.19.15}"
 CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2025.2.1}"
+EDITION="${EDITION:-kiosk}"
+
+# Default to fast incremental caching & zstd level 6 locally; full clean level 15 in CI
+if [[ "${CI:-}" == "true" ]]; then
+  USE_CACHE="${USE_CACHE:-0}"
+  SQUASHFS_LEVEL="${SQUASHFS_LEVEL:-15}"
+else
+  USE_CACHE="${USE_CACHE:-1}"
+  SQUASHFS_LEVEL="${SQUASHFS_LEVEL:-6}"
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -e|--edition)
+      EDITION="$(tr '[:upper:]' '[:lower:]' <<<"${2:-}")"
+      shift 2
+      ;;
+    --edition=*)
+      EDITION="$(tr '[:upper:]' '[:lower:]' <<<"${1#*=}")"
+      shift
+      ;;
+    --web|--headless)
+      EDITION="web"
+      shift
+      ;;
+    --kiosk|--hdmi)
+      EDITION="kiosk"
+      shift
+      ;;
+    --fast)
+      SQUASHFS_LEVEL=3
+      USE_CACHE=1
+      shift
+      ;;
+    --no-cache)
+      USE_CACHE=0
+      shift
+      ;;
+    *)
+      echo "error: unknown option '$1' (supported: --edition <kiosk|hdmi|web>, --fast, --no-cache)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+[[ "${EDITION}" == "hdmi" ]] && EDITION="kiosk"
+if [[ "${EDITION}" != "kiosk" && "${EDITION}" != "web" ]]; then
+  echo "error: unsupported edition '${EDITION}' (supported: kiosk, hdmi, web)" >&2
+  exit 1
+fi
 
 mkdir -p "${WORK_DIR}" "${OUT_DIR}"
 rm -rf "${ROOTFS_DIR}"
 
-echo "[1/6] Bootstrapping minimal Debian 12 (bookworm) amd64 rootfs..."
-debootstrap --arch=amd64 --variant=minbase \
-  --include="ca-certificates,apt-utils" \
-  bookworm "${ROOTFS_DIR}" "${DEBIAN_MIRROR}"
-
 unmount_chroot_vfs() {
   rm -f "${ROOTFS_DIR}/usr/sbin/policy-rc.d" 2>/dev/null || true
-  umount -lf "${ROOTFS_DIR}/dev/pts" 2>/dev/null || true
-  umount -lf "${ROOTFS_DIR}/dev"     2>/dev/null || true
-  umount -lf "${ROOTFS_DIR}/sys"     2>/dev/null || true
-  umount -lf "${ROOTFS_DIR}/proc"    2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/var/cache/apt/archives" 2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/dev/pts"                2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/dev"                    2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/sys"                    2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/proc"                   2>/dev/null || true
 }
 trap unmount_chroot_vfs EXIT
 
-mount -t proc proc "${ROOTFS_DIR}/proc"
-mount -t sysfs sys "${ROOTFS_DIR}/sys"
-mount --bind /dev "${ROOTFS_DIR}/dev"
-mount --bind /dev/pts "${ROOTFS_DIR}/dev/pts"
+mount_chroot_vfs() {
+  mount -t proc proc "${ROOTFS_DIR}/proc"
+  mount -t sysfs sys "${ROOTFS_DIR}/sys"
+  mount --bind /dev "${ROOTFS_DIR}/dev"
+  mount --bind /dev/pts "${ROOTFS_DIR}/dev/pts"
+}
 
-cat > "${ROOTFS_DIR}/usr/sbin/policy-rc.d" <<'PRC'
-#!/bin/sh
-exit 101
-PRC
-chmod 0755 "${ROOTFS_DIR}/usr/sbin/policy-rc.d"
-
-echo "[2/6] Installing kernel, systemd-networkd, nftables, LightDM/Openbox Kiosk & Electron deps..."
-echo "ppgw-gateway" > "${ROOTFS_DIR}/etc/hostname"
-
-chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive /bin/bash -eux <<'EOS'
+if [[ "${EDITION}" == "web" ]]; then
+  BASE_INSTALL_SCRIPT="$(cat <<'EOS'
 apt-get update
 apt-get install -y --no-install-recommends \
-  systemd systemd-sysv udev dbus kmod \
-  iproute2 nftables iputils-ping curl openssh-server \
-  cloud-guest-utils e2fsprogs util-linux procps libcap2-bin \
+  systemd systemd-sysv udev dbus kmod busybox \
+  iproute2 nftables iputils-ping curl jq libstdc++6 openssh-server \
+  cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
+  linux-image-amd64 initramfs-tools
+
+groupadd -f -g 7890 mihomo
+groupadd -f ppgw-admin
+id -u ppgw >/dev/null 2>&1 || useradd -m -d /var/lib/ppgw -s /bin/bash -g mihomo -G ppgw-admin ppgw
+groupadd -f -g 7844 cfproxy
+groupadd -f -g 7845 cfdirect
+id -u cfproxy >/dev/null 2>&1 || useradd -r -u 7844 -g 7844 -s /usr/sbin/nologin cfproxy
+id -u cfdirect >/dev/null 2>&1 || useradd -r -u 7845 -g 7845 -s /usr/sbin/nologin cfdirect
+
+systemctl enable systemd-networkd.service
+systemctl disable ssh.service || true
+EOS
+)"
+else
+  BASE_INSTALL_SCRIPT="$(cat <<'EOS'
+apt-get update
+apt-get install -y --no-install-recommends \
+  systemd systemd-sysv udev dbus kmod busybox \
+  iproute2 nftables iputils-ping curl jq openssh-server \
+  cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
   linux-image-amd64 initramfs-tools \
   xserver-xorg-core xserver-xorg-input-libinput xserver-xorg-video-fbdev xserver-xorg-video-vesa \
   x11-xserver-utils x11-utils lightdm lightdm-gtk-greeter openbox unclutter \
@@ -68,95 +131,275 @@ systemctl enable systemd-networkd.service
 systemctl disable ssh.service || true
 systemctl enable lightdm.service
 EOS
+)"
+fi
 
-echo "[3/6] Installing sniffbox, sb-agent, webroot, Clash Party bundle, Mihomo & Cloudflared..."
+BASE_KEY="$(printf '%s\n%s\n%s\n' "${EDITION}" "${DEBIAN_MIRROR}" "${BASE_INSTALL_SCRIPT}" | sha256sum | awk '{print substr($1,1,16)}')"
+BASE_TAR="${CACHE_DIR}/base-rootfs-bookworm-${EDITION}-${BASE_KEY}.tar.zst"
+
+if [[ "${USE_CACHE}" == "1" && -f "${BASE_TAR}" ]]; then
+  echo "[1-2/6] Restoring cached Debian 12 (${EDITION}) base rootfs snapshot (${BASE_TAR##*/})..."
+  mkdir -p "${ROOTFS_DIR}"
+  tar --numeric-owner -C "${ROOTFS_DIR}" -I 'zstd -d -T0' -xf "${BASE_TAR}"
+  mount_chroot_vfs
+else
+  echo "[1/6] Bootstrapping minimal Debian 12 (bookworm, edition=${EDITION}) amd64 rootfs..."
+  DEBOOTSTRAP_ARGS=(--arch=amd64 --variant=minbase --include="ca-certificates,apt-utils")
+  if [[ "${USE_CACHE}" == "1" ]]; then
+    mkdir -p "${CACHE_DIR}/debootstrap" "${CACHE_DIR}/apt-archives"
+    DEBOOTSTRAP_ARGS+=(--cache-dir="${CACHE_DIR}/debootstrap")
+  fi
+  debootstrap "${DEBOOTSTRAP_ARGS[@]}" bookworm "${ROOTFS_DIR}" "${DEBIAN_MIRROR}"
+
+  mount_chroot_vfs
+  if [[ "${USE_CACHE}" == "1" ]]; then
+    mkdir -p "${ROOTFS_DIR}/var/cache/apt/archives"
+    mount --bind "${CACHE_DIR}/apt-archives" "${ROOTFS_DIR}/var/cache/apt/archives"
+  fi
+
+  cat > "${ROOTFS_DIR}/usr/sbin/policy-rc.d" <<'PRC'
+#!/bin/sh
+exit 101
+PRC
+  chmod 0755 "${ROOTFS_DIR}/usr/sbin/policy-rc.d"
+
+  echo "[2/6] Installing kernel, systemd-networkd, nftables & ${EDITION} runtime deps..."
+  echo "ppgw-gateway" > "${ROOTFS_DIR}/etc/hostname"
+  chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive /bin/bash -eux <<<"${BASE_INSTALL_SCRIPT}"
+
+  if [[ "${USE_CACHE}" == "1" ]]; then
+    umount -lf "${ROOTFS_DIR}/var/cache/apt/archives" 2>/dev/null || true
+    unmount_chroot_vfs
+    rm -rf "${ROOTFS_DIR}/var/lib/apt/lists/"* "${ROOTFS_DIR}/tmp/"* "${ROOTFS_DIR}/var/tmp/"*
+    echo "  -> Saving base rootfs snapshot to ${BASE_TAR} for fast subsequent builds..."
+    mkdir -p "${CACHE_DIR}"
+    rm -f "${CACHE_DIR}/base-rootfs-bookworm-${EDITION}-"*.tar.zst
+    tar --numeric-owner -C "${ROOTFS_DIR}" -I 'zstd -T0 -3' -cf "${BASE_TAR}.tmp" .
+    mv -f "${BASE_TAR}.tmp" "${BASE_TAR}"
+    mount_chroot_vfs
+  fi
+fi
+
+echo "[3/6] Installing sniffbox, sb-agent, webroot, Clash Party (${EDITION}), Mihomo & Cloudflared..."
 install -Dm755 "${REPO_ROOT}/sniffbox/target/release/sniffbox" "${ROOTFS_DIR}/usr/local/bin/sniffbox"
 install -Dm755 "${REPO_ROOT}/sniffbox/target/release/sb-agent" "${ROOTFS_DIR}/usr/local/bin/sb-agent"
 
-mkdir -p "${ROOTFS_DIR}/usr/share/sniffbox/webroot" "${ROOTFS_DIR}/etc/ppgw"
-cp -a "${REPO_ROOT}/sniffbox/webroot/." "${ROOTFS_DIR}/usr/share/sniffbox/webroot/"
+mkdir -p "${ROOTFS_DIR}/usr/share/ppgw/webroot" "${ROOTFS_DIR}/usr/share/sniffbox" "${ROOTFS_DIR}/etc/ppgw"
+cp -r --preserve=mode,timestamps,links "${REPO_ROOT}/sniffbox/webroot/." "${ROOTFS_DIR}/usr/share/ppgw/webroot/"
+ln -sfn ../ppgw/webroot "${ROOTFS_DIR}/usr/share/sniffbox/webroot"
 
-# Install unpacked Clash Party Linux x64 app into /opt/clash-party
 mkdir -p "${ROOTFS_DIR}/opt/clash-party"
-if [[ -d "${REPO_ROOT}/clash-party/dist/linux-unpacked" ]]; then
-  cp -a "${REPO_ROOT}/clash-party/dist/linux-unpacked/." "${ROOTFS_DIR}/opt/clash-party/"
-fi
-if [[ -x "${ROOTFS_DIR}/opt/clash-party/mihomo-party" && ! -e "${ROOTFS_DIR}/opt/clash-party/clash-party" ]]; then
-  ln -sf mihomo-party "${ROOTFS_DIR}/opt/clash-party/clash-party"
+if [[ "${EDITION}" == "web" ]]; then
+  if [[ ! -d "${REPO_ROOT}/clash-party/dist/linux-web" ]]; then
+    echo "error: missing clash-party/dist/linux-web; build pure-Node bundle first" >&2
+    exit 1
+  fi
+  cp -r --preserve=mode,timestamps,links "${REPO_ROOT}/clash-party/dist/linux-web/." "${ROOTFS_DIR}/opt/clash-party/"
+else
+  if [[ -d "${REPO_ROOT}/clash-party/dist/linux-unpacked" ]]; then
+    cp -r --preserve=mode,timestamps,links "${REPO_ROOT}/clash-party/dist/linux-unpacked/." "${ROOTFS_DIR}/opt/clash-party/"
+  fi
+  if [[ -x "${ROOTFS_DIR}/opt/clash-party/mihomo-party" && ! -e "${ROOTFS_DIR}/opt/clash-party/clash-party" ]]; then
+    ln -sf mihomo-party "${ROOTFS_DIR}/opt/clash-party/clash-party"
+  fi
 fi
 
-# Ensure Clash Party Smart core (mihomo-smart), official Mihomo core, LightGBM Model.bin & GeoSite.dat are present
+DL_CACHE="${CACHE_DIR}/downloads"
+[[ "${USE_CACHE}" == "1" ]] && mkdir -p "${DL_CACHE}"
+
+# Ensure Clash Party Smart core (mihomo-smart), LightGBM Model.bin & GeoSite.dat are present.
+# Symlink mihomo & mihomo-alpha -> mihomo-smart to avoid bundling 3x ~60 MiB duplicate Go binaries.
 mkdir -p "${ROOTFS_DIR}/opt/clash-party/resources/sidecar" "${ROOTFS_DIR}/opt/clash-party/resources/files"
 if [[ ! -x "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" ]]; then
-  SMART_VER="$(curl -fsSL "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/version.txt" | tr -d '[:space:]')"
-  curl -fsSL "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/mihomo-linux-amd64-compatible-${SMART_VER}.gz" \
-    | gunzip > "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
+  if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/mihomo-smart-amd64" ]]; then
+    cp -f "${DL_CACHE}/mihomo-smart-amd64" "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
+  else
+    SMART_VER="$(curl -fsSL "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/version.txt" | tr -d '[:space:]')"
+    curl -fsSL "https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/mihomo-linux-amd64-compatible-${SMART_VER}.gz" \
+      | gunzip > "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
+    [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" "${DL_CACHE}/mihomo-smart-amd64"
+  fi
   chmod 0755 "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
 fi
-
-if [[ ! -x "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo" ]]; then
-  curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz" \
-    | gunzip > "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
-  chmod 0755 "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
-fi
+ln -sfn mihomo-smart "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
+ln -sfn mihomo-smart "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-alpha"
 
 if [[ ! -f "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin" ]]; then
-  curl -fsSL "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin" \
-    -o "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin"
+  if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/Model.bin" ]]; then
+    cp -f "${DL_CACHE}/Model.bin" "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin"
+  else
+    curl -fsSL "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin" \
+      -o "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin"
+    [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin" "${DL_CACHE}/Model.bin"
+  fi
 fi
 
 if [[ ! -x "${ROOTFS_DIR}/usr/bin/cloudflared" ]]; then
-  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
-    -o "${ROOTFS_DIR}/usr/bin/cloudflared"
+  CF_CACHED="${DL_CACHE}/cloudflared-${CLOUDFLARED_VERSION}-amd64"
+  if [[ "${USE_CACHE}" == "1" && -f "${CF_CACHED}" ]]; then
+    cp -f "${CF_CACHED}" "${ROOTFS_DIR}/usr/bin/cloudflared"
+  else
+    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+      -o "${ROOTFS_DIR}/usr/bin/cloudflared"
+    [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/usr/bin/cloudflared" "${CF_CACHED}"
+  fi
   chmod 0755 "${ROOTFS_DIR}/usr/bin/cloudflared"
 fi
 
 if [[ -f "${ROOTFS_DIR}/opt/clash-party/resources/files/geosite.dat" ]]; then
-  cp -f "${ROOTFS_DIR}/opt/clash-party/resources/files/geosite.dat" "${ROOTFS_DIR}/etc/ppgw/GeoSite.dat"
+  ln -sfn /opt/clash-party/resources/files/geosite.dat "${ROOTFS_DIR}/etc/ppgw/GeoSite.dat"
+elif [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/geosite.dat" ]]; then
+  cp -f "${DL_CACHE}/geosite.dat" "${ROOTFS_DIR}/etc/ppgw/GeoSite.dat"
 else
   curl -fsSL "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat" \
     -o "${ROOTFS_DIR}/etc/ppgw/GeoSite.dat" || true
+  if [[ "${USE_CACHE}" == "1" && -f "${ROOTFS_DIR}/etc/ppgw/GeoSite.dat" ]]; then
+    cp -f "${ROOTFS_DIR}/etc/ppgw/GeoSite.dat" "${DL_CACHE}/geosite.dat"
+  fi
 fi
 
-echo "[4/6] Applying appliance overlay configs, Openbox Kiosk & initramfs hooks..."
-cp -a "${BUILDER_DIR}/overlay/." "${ROOTFS_DIR}/"
+echo "[4/6] Applying appliance overlay configs, HDMI Console TUI & initramfs hooks..."
+cp -r --preserve=mode,timestamps,links "${BUILDER_DIR}/overlay/." "${ROOTFS_DIR}/"
+chown 0:0 "${ROOTFS_DIR}" "${ROOTFS_DIR}/etc" "${ROOTFS_DIR}/usr"
 chmod 0755 \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-net-bootstrap" \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-emergency-reset" \
-  "${ROOTFS_DIR}/etc/xdg/openbox/autostart" \
+  "${ROOTFS_DIR}/usr/local/bin/ppgw-console-tui" \
   "${ROOTFS_DIR}/etc/initramfs-tools/hooks/ppgw-tools" \
-  "${ROOTFS_DIR}/etc/initramfs-tools/scripts/init-bottom/ppgw-overlay"
+  "${ROOTFS_DIR}/etc/initramfs-tools/scripts/local-bottom/ppgw-overlay"
+ln -sfn ppgw-console-tui "${ROOTFS_DIR}/usr/local/bin/ppgw-console"
+
+if [[ "${EDITION}" == "web" ]]; then
+  rm -rf \
+    "${ROOTFS_DIR}/etc/X11" \
+    "${ROOTFS_DIR}/etc/lightdm" \
+    "${ROOTFS_DIR}/etc/xdg/openbox" \
+    "${ROOTFS_DIR}/etc/systemd/system/lightdm.service.d"
+else
+  chmod 0755 "${ROOTFS_DIR}/etc/xdg/openbox/autostart"
+fi
 
 rm -f "${ROOTFS_DIR}/usr/sbin/policy-rc.d"
 
-chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive /bin/bash -eux <<'EOS'
-for appbin in /opt/clash-party/mihomo-party /opt/clash-party/clash-party; do
-  if [[ -f "${appbin}" && ! -L "${appbin}" ]]; then
-    setcap 'cap_net_bind_service=+ep' "${appbin}" || true
-  fi
-done
+# Ensure zstd binary is present inside the rootfs for COMPRESS=zstd in initramfs-tools
+if [[ ! -x "${ROOTFS_DIR}/usr/bin/zstd" && -x /usr/bin/zstd ]]; then
+  install -Dm755 /usr/bin/zstd "${ROOTFS_DIR}/usr/bin/zstd"
+fi
+
+chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive EDITION="${EDITION}" /bin/bash -eux <<'EOS'
+if [[ "${EDITION}" == "kiosk" ]]; then
+  echo "/opt/clash-party" > /etc/ld.so.conf.d/clash-party.conf
+  ldconfig
+  for appbin in /opt/clash-party/mihomo-party /opt/clash-party/clash-party; do
+    if [[ -f "${appbin}" && ! -L "${appbin}" ]]; then
+      setcap -r "${appbin}" 2>/dev/null || true
+    fi
+  done
+else
+  ldconfig
+fi
+
 for corebin in /opt/clash-party/resources/sidecar/mihomo-smart /opt/clash-party/resources/sidecar/mihomo /opt/clash-party/resources/sidecar/mihomo-alpha; do
-  if [[ -x "${corebin}" ]]; then
+  if [[ -x "${corebin}" && ! -L "${corebin}" ]]; then
     setcap 'cap_net_bind_service,cap_net_admin,cap_net_raw=+ep' "${corebin}" || true
   fi
 done
+
+# Prune non-gateway kernel subsystems (audio, webcam/TV, Wi-Fi, Bluetooth, InfiniBand, discrete gaming GPUs)
+for kdir in /lib/modules/*; do
+  [[ -d "${kdir}/kernel" ]] || continue
+  kver="$(basename "${kdir}")"
+  rm -rf \
+    "${kdir}/kernel/sound" \
+    "${kdir}/kernel/drivers/media" \
+    "${kdir}/kernel/drivers/infiniband" \
+    "${kdir}/kernel/drivers/bluetooth" \
+    "${kdir}/kernel/drivers/net/wireless" \
+    "${kdir}/kernel/drivers/iio" \
+    "${kdir}/kernel/drivers/isdn" \
+    "${kdir}/kernel/drivers/firewire" \
+    "${kdir}/kernel/drivers/thunderbolt" \
+    "${kdir}/kernel/drivers/gpu/drm/amd" \
+    "${kdir}/kernel/drivers/gpu/drm/nouveau" \
+    "${kdir}/kernel/drivers/gpu/drm/radeon" \
+    "${kdir}/kernel/net/bluetooth" \
+    "${kdir}/kernel/net/mac80211" \
+    "${kdir}/kernel/net/wireless" \
+    "${kdir}/kernel/lib/test_bpf.ko" \
+    "${kdir}"/kernel/drivers/block/floppy.ko* \
+    "${kdir}"/kernel/drivers/hid/wacom.ko* \
+    "${kdir}"/kernel/drivers/hid/hid-playstation.ko* \
+    "${kdir}"/kernel/drivers/hid/hid-nintendo.ko* \
+    "${kdir}"/kernel/drivers/hid/hid-steam.ko* \
+    "${kdir}"/kernel/drivers/hid/hid-wiimote.ko* \
+    "${kdir}"/kernel/drivers/hid/hid-roccat* \
+    "${kdir}/kernel/drivers/hid/surface-hid" \
+    "${kdir}/kernel/drivers/hid/amd-sfh-hid" \
+    "${kdir}/kernel/drivers/hid/intel-ish-hid"
+  depmod -a "${kver}"
+done
+
 systemctl enable ppgw-agent.service ppgw-sniffbox.service ppgw-clash-headless.service
+systemctl mask systemd-networkd-wait-online.service e2scrub_reap.service e2scrub_all.timer apt-daily.timer apt-daily-upgrade.timer || true
 update-initramfs -u -k all
-apt-get clean
-rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+INITRD_CHECK="$(ls -1 /boot/initrd.img-* | sort -V | tail -n1)"
+INITRD_FILES="$(lsinitramfs "${INITRD_CHECK}")"
+grep -q "scripts/local-bottom/ppgw-overlay" <<<"${INITRD_FILES}"
+grep -Eq "(^|/)grep$" <<<"${INITRD_FILES}"
+grep -Eq "(^|/)growpart$" <<<"${INITRD_FILES}"
+
+# Trim redundant licenses, unused locale packs (keep English & Chinese), CJK Serif fonts, docs & APT binary caches
+rm -f /opt/clash-party/LICENSES.chromium.html /opt/clash-party/LICENSE.electron.txt
+if [[ -d /opt/clash-party/locales ]]; then
+  find /opt/clash-party/locales -maxdepth 1 -type f -name '*.pak' \
+    ! -name 'en-US.pak' ! -name 'en-GB.pak' ! -name 'zh-CN.pak' ! -name 'zh-TW.pak' -delete
+fi
+rm -f /usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc
+command -v fc-cache >/dev/null 2>&1 && fc-cache -f || true
+rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/lintian/*
+if [[ -d /usr/share/locale ]]; then
+  find /usr/share/locale -mindepth 1 -maxdepth 1 -type d \
+    ! -name 'en*' ! -name 'zh*' ! -name 'C*' -exec rm -rf {} +
+fi
+rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial /var/cache/apt/*.bin /var/lib/apt/lists/* /tmp/* /var/tmp/*
 EOS
 
 unmount_chroot_vfs
 trap - EXIT
 
-echo "[5/6] Extracting kernel + initrd and compressing SquashFS..."
+if [[ "${EDITION}" == "web" ]]; then
+  OUT_VMLINUZ="${OUT_DIR}/vmlinuz-web"
+  OUT_INITRD="${OUT_DIR}/initrd-web.img"
+  OUT_SQUASHFS="${OUT_DIR}/rootfs-web.squashfs"
+else
+  OUT_VMLINUZ="${OUT_DIR}/vmlinuz"
+  OUT_INITRD="${OUT_DIR}/initrd.img"
+  OUT_SQUASHFS="${OUT_DIR}/rootfs.squashfs"
+fi
+
+echo "[5/6] Extracting kernel + initrd and compressing SquashFS (edition=${EDITION}, zstd level ${SQUASHFS_LEVEL})..."
 VMLINUZ="$(ls -1 "${ROOTFS_DIR}"/boot/vmlinuz-* | sort -V | tail -n1)"
 INITRD="$(ls -1 "${ROOTFS_DIR}"/boot/initrd.img-* | sort -V | tail -n1)"
-cp -f "${VMLINUZ}" "${OUT_DIR}/vmlinuz"
-cp -f "${INITRD}" "${OUT_DIR}/initrd.img"
+cp -f "${VMLINUZ}" "${OUT_VMLINUZ}"
+cp -f "${INITRD}" "${OUT_INITRD}"
 
-rm -f "${OUT_DIR}/rootfs.squashfs"
-mksquashfs "${ROOTFS_DIR}" "${OUT_DIR}/rootfs.squashfs" -comp zstd -Xcompression-level 15 -noappend -e boot proc sys dev run tmp
+# Keep empty VFS/overlay mountpoint directories inside SquashFS while excluding their build-time contents
+mkdir -p \
+  "${ROOTFS_DIR}/boot" \
+  "${ROOTFS_DIR}/proc" \
+  "${ROOTFS_DIR}/sys" \
+  "${ROOTFS_DIR}/dev" \
+  "${ROOTFS_DIR}/run" \
+  "${ROOTFS_DIR}/tmp" \
+  "${ROOTFS_DIR}/data" \
+  "${ROOTFS_DIR}/rom" \
+  "${ROOTFS_DIR}/mnt/system"
+chmod 1777 "${ROOTFS_DIR}/tmp"
+
+rm -f "${OUT_SQUASHFS}"
+mksquashfs "${ROOTFS_DIR}" "${OUT_SQUASHFS}" \
+  -comp zstd -Xcompression-level "${SQUASHFS_LEVEL}" -processors "$(nproc)" -noappend \
+  -wildcards -e 'boot/*' 'proc/*' 'sys/*' 'dev/*' 'run/*' 'tmp/*'
 rm -rf "${ROOTFS_DIR}"
 
-echo "[6/6] Rootfs SquashFS ready at ${OUT_DIR}/rootfs.squashfs"
+echo "[6/6] Rootfs SquashFS ready at ${OUT_SQUASHFS}"

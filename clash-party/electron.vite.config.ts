@@ -19,13 +19,64 @@ const monacoEditorPlugin = isObjectWithDefaultFunction(monacoEditorPluginModule)
 const isLegacyBuild = process.env.LEGACY_BUILD === 'true'
 const legacyExternal = ['sysproxy-rs', 'electron', 'utf-8-validate', 'bufferutil']
 
+// Pure-Node Web-Only Gateway build: bundle all deps & alias Electron/desktop APIs to headless shims
+const isWebOnlyBuild = process.env.PPGW_WEB_ONLY === 'true'
+const webOnlyExternal = ['utf-8-validate', 'bufferutil']
+const webOnlyMainShimPlugin = {
+  name: 'ppgw-web-only-electron-shim',
+  enforce: 'pre' as const,
+  resolveId(source: string): string | null {
+    if (source === 'electron' || source.startsWith('electron/')) {
+      return resolve('src/main/headless/electronShim.ts')
+    }
+    if (source === '@electron-toolkit/utils') {
+      return resolve('src/main/headless/electronToolkitShim.ts')
+    }
+    if (source === 'sysproxy-rs') {
+      return resolve('src/main/headless/sysproxyShim.ts')
+    }
+    return null
+  },
+  configResolved(resolvedConfig: { build: { rollupOptions: { external?: unknown } } }): void {
+    const ext = resolvedConfig.build.rollupOptions.external
+    if (Array.isArray(ext)) {
+      resolvedConfig.build.rollupOptions.external = ext.filter(
+        (item) => item !== 'electron' && String(item) !== '/^electron\\/.+/'
+      )
+    }
+  }
+}
+
 export default defineConfig({
   main: {
     define: { __LEGACY_BUILD__: JSON.stringify(isLegacyBuild) },
-    plugins: isLegacyBuild ? [] : [externalizeDepsPlugin()],
-    build: isLegacyBuild
-      ? { rollupOptions: { external: legacyExternal, output: { format: 'cjs' } } }
-      : undefined
+    plugins: isWebOnlyBuild
+      ? [webOnlyMainShimPlugin]
+      : isLegacyBuild
+        ? []
+        : [externalizeDepsPlugin()],
+    resolve: isWebOnlyBuild
+      ? {
+          alias: {
+            electron: resolve('src/main/headless/electronShim.ts'),
+            '@electron-toolkit/utils': resolve('src/main/headless/electronToolkitShim.ts'),
+            'sysproxy-rs': resolve('src/main/headless/sysproxyShim.ts')
+          }
+        }
+      : undefined,
+    build: isWebOnlyBuild
+      ? {
+          rollupOptions: {
+            external: webOnlyExternal,
+            output: {
+              format: 'cjs',
+              entryFileNames: 'headless-server.cjs'
+            }
+          }
+        }
+      : isLegacyBuild
+        ? { rollupOptions: { external: legacyExternal, output: { format: 'cjs' } } }
+        : undefined
   },
   preload: {
     plugins: isLegacyBuild ? [] : [externalizeDepsPlugin()],

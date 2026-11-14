@@ -1,0 +1,167 @@
+#!/bin/sh
+# PPGW x Clash Party Initramfs OverlayFS Boot Orchestrator (local-bottom):
+#   Runs after local_mount_root while udevd is still active and before init-bottom/udev
+#   moves /dev into ${rootmnt}/dev.
+#   1. Automatic PPGW_DATA partition expansion whenever underlying disk/VHDX/QCOW2 grows
+#   2. One-click Factory Reset (/data/.factory-reset -> wipe upperdir)
+#   3. Lossless .upd SquashFS atomic swap (/data/upgrade/rootfs.squashfs.new)
+#   4. OverlayFS root mount (lower=/mnt/system/rootfs.squashfs, upper=/mnt/data/upper)
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+  prereqs) prereqs; exit 0 ;;
+esac
+
+ppgw_enabled=0
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    ppgw_overlay=1) ppgw_enabled=1 ;;
+  esac
+done
+[ "$ppgw_enabled" = "1" ] || exit 0
+
+log_msg() {
+  echo "ppgw-overlay: $*" >&2
+}
+
+move_mount() {
+  mount -n -o move "$1" "$2" 2>/dev/null || mount -n --move "$1" "$2"
+}
+
+find_label() {
+  label="$1"
+  if [ -b "/dev/disk/by-label/${label}" ]; then
+    readlink -f "/dev/disk/by-label/${label}" 2>/dev/null || echo "/dev/disk/by-label/${label}"
+    return 0
+  fi
+  if [ -x /usr/sbin/blkid ]; then
+    /usr/sbin/blkid -L "${label}" 2>/dev/null && return 0
+  fi
+  if [ -x /sbin/blkid ]; then
+    /sbin/blkid -L "${label}" 2>/dev/null && return 0
+  fi
+  blkid -L "${label}" 2>/dev/null || true
+}
+
+modprobe loop 2>/dev/null || true
+modprobe squashfs 2>/dev/null || true
+modprobe overlay 2>/dev/null || true
+
+# Wait up to 10s for storage bus (Hyper-V VMBus SCSI / VirtIO / NVMe / USB) to settle labels
+SYS_DEV=""
+DATA_DEV=""
+i=0
+while [ "$i" -lt 10 ]; do
+  SYS_DEV="$(find_label PPGW_SYSTEM)"
+  DATA_DEV="$(find_label PPGW_DATA)"
+  if [ -n "$SYS_DEV" ] && [ -b "$SYS_DEV" ] && [ -n "$DATA_DEV" ] && [ -b "$DATA_DEV" ]; then
+    break
+  fi
+  udevadm settle --timeout=2 2>/dev/null || true
+  SYS_DEV="$(find_label PPGW_SYSTEM)"
+  DATA_DEV="$(find_label PPGW_DATA)"
+  if [ -n "$SYS_DEV" ] && [ -b "$SYS_DEV" ] && [ -n "$DATA_DEV" ] && [ -b "$DATA_DEV" ]; then
+    break
+  fi
+  sleep 1
+  i=$((i + 1))
+done
+
+if [ -z "$SYS_DEV" ] || [ -z "$DATA_DEV" ]; then
+  log_msg "ERROR: could not locate PPGW_SYSTEM ($SYS_DEV) or PPGW_DATA ($DATA_DEV)"
+  exit 1
+fi
+
+SYS_DEV="$(readlink -f "$SYS_DEV" 2>/dev/null || echo "$SYS_DEV")"
+DATA_DEV="$(readlink -f "$DATA_DEV" 2>/dev/null || echo "$DATA_DEV")"
+
+mkdir -p /mnt/system /mnt/data /mnt/lower
+umount "${rootmnt}" 2>/dev/null || true
+
+# 1. Auto-expand PPGW_DATA partition (partition 4) only when the disk/VHDX/QCOW2 has >= 2 MiB free tail space
+DISK_DEV="$(echo "$DATA_DEV" | sed -E 's/([0-9])p[0-9]+$/\1/; s/([a-z])[0-9]+$/\1/')"
+if command -v growpart >/dev/null 2>&1 && [ -b "$DISK_DEV" ]; then
+  need_grow=1
+  disk_name="${DISK_DEV#/dev/}"
+  data_name="${DATA_DEV#/dev/}"
+  if [ -r "/sys/class/block/${disk_name}/size" ] \
+    && [ -r "/sys/class/block/${data_name}/start" ] \
+    && [ -r "/sys/class/block/${data_name}/size" ]; then
+    disk_secs="$(cat "/sys/class/block/${disk_name}/size" 2>/dev/null || echo 0)"
+    p4_start="$(cat "/sys/class/block/${data_name}/start" 2>/dev/null || echo 0)"
+    p4_size="$(cat "/sys/class/block/${data_name}/size" 2>/dev/null || echo 0)"
+    if [ "$((disk_secs - p4_start - p4_size))" -lt 4096 ]; then
+      need_grow=0
+    fi
+  fi
+  if [ "$need_grow" = "1" ]; then
+    dd if="$DISK_DEV" of=/tmp/ppgw-mbr-boot.bin bs=440 count=1 2>/dev/null || true
+    if growpart "$DISK_DEV" 4; then
+      if [ -s /tmp/ppgw-mbr-boot.bin ]; then
+        dd if=/tmp/ppgw-mbr-boot.bin of="$DISK_DEV" bs=440 count=1 conv=notrunc 2>/dev/null || true
+      fi
+      log_msg "Expanded ${DISK_DEV} partition 4; resizing ext4 filesystem on ${DATA_DEV}..."
+      udevadm settle --timeout=3 2>/dev/null || sleep 1
+      NEW_DATA_DEV="$(find_label PPGW_DATA)"
+      if [ -n "$NEW_DATA_DEV" ] && [ -b "$NEW_DATA_DEV" ]; then
+        DATA_DEV="$(readlink -f "$NEW_DATA_DEV" 2>/dev/null || echo "$NEW_DATA_DEV")"
+      fi
+      e2fsck -fy "$DATA_DEV" || true
+      resize2fs "$DATA_DEV" || true
+    fi
+    rm -f /tmp/ppgw-mbr-boot.bin
+  fi
+fi
+
+mount -t ext4 "$DATA_DEV" /mnt/data
+if [ ! -f /mnt/data/.expanded ]; then
+  date +%s > /mnt/data/.expanded 2>/dev/null || echo 1 > /mnt/data/.expanded
+fi
+
+# 2. Factory Reset check (/data/.factory-reset written by sb-agent)
+if [ -f /mnt/data/.factory-reset ]; then
+  log_msg "Performing factory reset (wiping OverlayFS upperdir)..."
+  rm -rf /mnt/data/upper /mnt/data/work /mnt/data/.factory-reset
+fi
+
+# 3. Atomic .upd SquashFS firmware upgrade check
+mount -t ext4 -o ro "$SYS_DEV" /mnt/system
+if [ -f /mnt/data/upgrade/rootfs.squashfs.new ]; then
+  log_msg "Applying staged .upd SquashFS firmware upgrade..."
+  mount -o remount,rw /mnt/system
+  cp -f /mnt/system/rootfs.squashfs /mnt/system/rootfs.squashfs.bak || true
+  mv -f /mnt/data/upgrade/rootfs.squashfs.new /mnt/system/rootfs.squashfs
+  rm -f /mnt/data/upgrade/pending.json /mnt/data/upgrade/upgrade.meta
+  sync
+  mount -o remount,ro /mnt/system
+fi
+
+mkdir -p /mnt/data/upper /mnt/data/work /mnt/data/upgrade
+
+# 4. Mount SquashFS lower + ext4 upper into OverlayFS rootmnt
+if ! mount -t squashfs -o loop,ro /mnt/system/rootfs.squashfs /mnt/lower 2>/dev/null; then
+  LOOP_DEV="$(losetup -f)"
+  losetup -r "$LOOP_DEV" /mnt/system/rootfs.squashfs
+  mount -t squashfs -o ro "$LOOP_DEV" /mnt/lower
+fi
+
+mount -t overlay overlay -o "lowerdir=/mnt/lower,upperdir=/mnt/data/upper,workdir=/mnt/data/work" "${rootmnt}"
+
+# Ensure all standard VFS mountpoints exist on the composite root before init-bottom/udev and run-init
+mkdir -p \
+  "${rootmnt}/dev" \
+  "${rootmnt}/proc" \
+  "${rootmnt}/sys" \
+  "${rootmnt}/run" \
+  "${rootmnt}/tmp" \
+  "${rootmnt}/boot" \
+  "${rootmnt}/data" \
+  "${rootmnt}/rom" \
+  "${rootmnt}/mnt/system"
+chmod 1777 "${rootmnt}/tmp"
+
+move_mount /mnt/data "${rootmnt}/data"
+move_mount /mnt/lower "${rootmnt}/rom"
+move_mount /mnt/system "${rootmnt}/mnt/system"
+

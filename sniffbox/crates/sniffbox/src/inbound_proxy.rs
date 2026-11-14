@@ -64,35 +64,60 @@ pub const HEALTHCHECK_PORT: u16 = 1079;
 pub fn start_inbound_proxy(
     shared: Arc<SharedState>,
     params: InboundProxyParams,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let ips = lan_ipv4s();
-        if ips.is_empty() {
-            tracing::warn!("openport fixed-on but no non-loopback IPv4 found; inbound proxy idle");
-            return;
-        }
-        let mut bound = Vec::with_capacity(ips.len());
-        for ip in ips {
-            let addr = SocketAddr::new(IpAddr::V4(ip), params.listen_port);
-            let listener = match TcpListener::bind(addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::warn!(%addr, ?e, "inbound proxy bind failed; skip this addr");
+        let mut bound_ips = std::collections::HashSet::new();
+        let mut bound_addrs = Vec::new();
+        let mut logged_waiting = false;
+
+        loop {
+            let ips = lan_ipv4s();
+            if ips.is_empty() && bound_addrs.is_empty() && !logged_waiting {
+                tracing::info!(
+                    "openport waiting for non-loopback IPv4; will bind automatically once NIC acquires IP"
+                );
+                logged_waiting = true;
+            }
+
+            let mut added = false;
+            for ip in ips {
+                if bound_ips.contains(&ip) {
                     continue;
                 }
-            };
-            tracing::info!(%addr, udp = params.udp, auth = shared.openport_auth().is_some(),
-                "inbound proxy (socks5+http) listening");
-            bound.push(addr);
-            let shared = Arc::clone(&shared);
-            let params = params.clone();
-            let mut sd = shutdown_rx.clone();
-            tokio::spawn(async move {
-                accept_loop(listener, shared, params, OPENPORT, &mut sd).await;
-            });
+                let addr = SocketAddr::new(IpAddr::V4(ip), params.listen_port);
+                let listener = match TcpListener::bind(addr).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tracing::warn!(%addr, ?e, "inbound proxy bind failed; will retry");
+                        continue;
+                    }
+                };
+                tracing::info!(%addr, udp = params.udp, auth = shared.openport_auth().is_some(),
+                    "inbound proxy (socks5+http) listening");
+                bound_ips.insert(ip);
+                bound_addrs.push(addr);
+                added = true;
+                let shared = Arc::clone(&shared);
+                let params = params.clone();
+                let mut sd = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    accept_loop(listener, shared, params, OPENPORT, &mut sd).await;
+                });
+            }
+            if added {
+                shared.set_openport_listen(bound_addrs.clone());
+            }
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
         }
-        shared.set_openport_listen(bound);
     });
 }
 

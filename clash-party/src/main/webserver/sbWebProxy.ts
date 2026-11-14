@@ -16,17 +16,53 @@ export function getSbWebTarget(): { hostname: string; port: number } {
   }
 }
 
-function rewriteSbWebPath(originalUrl: string): string {
-  const stripped = originalUrl.replace(/^\/sb-web/, '')
-  if (!stripped || stripped === '/') {
-    return '/ui/'
+function rewriteSbWebPath(originalUrl: string): { targetPath: string; strippedPrefix: boolean } {
+  if (originalUrl === '/sb-web' || originalUrl.startsWith('/sb-web/') || originalUrl.startsWith('/sb-web?')) {
+    const stripped = originalUrl.replace(/^\/sb-web/, '')
+    if (!stripped || stripped === '/') {
+      return { targetPath: '/ui/', strippedPrefix: true }
+    }
+    return { targetPath: stripped, strippedPrefix: true }
   }
-  return stripped
+  return { targetPath: originalUrl || '/ui/', strippedPrefix: false }
+}
+
+export async function checkSbWebHealth(timeoutMs = 1500): Promise<{ ok: boolean; target: string; error?: string }> {
+  const { hostname, port } = getSbWebTarget()
+  const target = `http://${hostname}:${port}`
+  return await new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname,
+        port,
+        path: '/ui/',
+        method: 'GET',
+        agent: false,
+        timeout: timeoutMs
+      },
+      (res) => {
+        res.resume()
+        const code = res.statusCode ?? 502
+        resolve({
+          ok: code >= 200 && code < 500,
+          target,
+          ...(code >= 500 ? { error: `HTTP ${code}` } : {})
+        })
+      }
+    )
+    req.on('timeout', () => {
+      req.destroy(new Error('timeout'))
+    })
+    req.on('error', (err) => {
+      resolve({ ok: false, target, error: err.message })
+    })
+    req.end()
+  })
 }
 
 export function proxySbWebHttp(req: Request, res: Response): void {
   const { hostname, port } = getSbWebTarget()
-  const targetPath = rewriteSbWebPath(req.originalUrl)
+  const { targetPath, strippedPrefix } = rewriteSbWebPath(req.originalUrl)
 
   const outHeaders: http.OutgoingHttpHeaders = { ...req.headers }
   outHeaders.host = `${hostname}:${port}`
@@ -44,11 +80,20 @@ export function proxySbWebHttp(req: Request, res: Response): void {
     },
     (upRes) => {
       const respHeaders = { ...upRes.headers }
-      // Rewrite root-relative redirects from sb-web so they stay under /sb-web
-      if (typeof respHeaders.location === 'string' && respHeaders.location.startsWith('/')) {
+      if (
+        strippedPrefix &&
+        typeof respHeaders.location === 'string' &&
+        respHeaders.location.startsWith('/')
+      ) {
         respHeaders.location = `/sb-web${respHeaders.location}`
       }
+      if (String(respHeaders['content-type'] || '').includes('text/event-stream')) {
+        upstream.setTimeout(0)
+      }
       res.writeHead(upRes.statusCode ?? 502, respHeaders)
+      if (typeof (res as Response & { flushHeaders?: () => void }).flushHeaders === 'function') {
+        res.flushHeaders()
+      }
       upRes.pipe(res)
     }
   )
@@ -64,6 +109,12 @@ export function proxySbWebHttp(req: Request, res: Response): void {
     }
   })
 
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      upstream.destroy()
+    }
+  })
+
   req.pipe(upstream)
 }
 
@@ -73,7 +124,7 @@ export function proxySbWebUpgrade(
   head: Buffer
 ): void {
   const { hostname, port } = getSbWebTarget()
-  const targetPath = rewriteSbWebPath(req.url || '/sb-web/')
+  const { targetPath } = rewriteSbWebPath(req.url || '/ui/')
 
   const upstream = net.connect(port, hostname, () => {
     const lines: string[] = [`${req.method || 'GET'} ${targetPath} HTTP/${req.httpVersion}`]

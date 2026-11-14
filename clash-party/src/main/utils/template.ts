@@ -11,7 +11,6 @@ import {
   DEFAULT_NAMESERVER_POLICY,
   DEFAULT_NETWORK_INFO_CARD_ORDER,
   DEFAULT_SIDER_ORDER,
-  DEFAULT_USE_SUB_STORE,
   DEFAULT_YAML_MAX_ALIAS_COUNT,
   getDefaultMihomoTunDevice,
   DEFAULT_USE_NAMESERVER_POLICY
@@ -44,7 +43,6 @@ export const defaultConfig: IAppConfig = {
   proxyCols: 'auto',
   connectionDirection: 'asc',
   connectionOrderBy: 'time',
-  useSubStore: DEFAULT_USE_SUB_STORE,
   autoQuitWithoutCore: false,
   autoQuitWithoutCoreDelay: 60,
   autoQuitWithoutCoreMode: 'core',
@@ -138,8 +136,21 @@ export const defaultControledMihomoConfig: Partial<IMihomoConfig> = {
   }
 }
 
+export const DEFAULT_EXAMPLE_PROFILE_ITEM: IProfileItem = {
+  id: 'default',
+  name: '默认示例配置 (Default)',
+  type: 'local',
+  interval: 0,
+  override: [],
+  useProxy: false,
+  allowFixedInterval: false,
+  autoUpdate: false,
+  updated: 0
+}
+
 export const defaultProfileConfig: IProfileConfig = {
-  items: []
+  current: 'default',
+  items: [DEFAULT_EXAMPLE_PROFILE_ITEM]
 }
 
 export const defaultOverrideConfig: IOverrideConfig = {
@@ -148,6 +159,40 @@ export const defaultOverrideConfig: IOverrideConfig = {
 
 export const defaultProfile: Partial<IMihomoConfig> = {
   proxies: [],
-  'proxy-groups': [],
-  rules: []
+  'proxy-groups': [
+    {
+      name: 'PROXY',
+      type: 'select',
+      proxies: ['DIRECT', 'REJECT']
+    },
+    {
+      name: 'FINAL',
+      type: 'select',
+      proxies: ['PROXY', 'DIRECT']
+    }
+  ],
+  rules: [
+    'DOMAIN-SUFFIX,local,DIRECT',
+    'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+    'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+    'IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+    'DOMAIN-SUFFIX,cn,DIRECT',
+    'DOMAIN-SUFFIX,baidu.com,DIRECT',
+    'DOMAIN-SUFFIX,qq.com,DIRECT',
+    'DOMAIN-SUFFIX,taobao.com,DIRECT',
+    'DOMAIN-SUFFIX,bilibili.com,DIRECT',
+    'DOMAIN-SUFFIX,apple.com,DIRECT',
+    'DOMAIN-SUFFIX,microsoft.com,DIRECT',
+    'DOMAIN-SUFFIX,github.com,PROXY',
+    'DOMAIN-SUFFIX,githubusercontent.com,PROXY',
+    'DOMAIN-SUFFIX,google.com,PROXY',
+    'DOMAIN-SUFFIX,googleapis.com,PROXY',
+    'DOMAIN-SUFFIX,youtube.com,PROXY',
+    'DOMAIN-SUFFIX,openai.com,PROXY',
+    'DOMAIN-SUFFIX,cloudflare.com,PROXY',
+    'GEOIP,CN,DIRECT,no-resolve',
+    'MATCH,FINAL'
+  ]
 }

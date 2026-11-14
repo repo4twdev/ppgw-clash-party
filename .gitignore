@@ -2,18 +2,22 @@
 sniffbox/target/
 
 # Clash Party build & downloaded resources (fetched via scripts/prepare.mjs in CI)
+.pnpm-store/
 clash-party/node_modules/
 clash-party/extra/
 clash-party/out/
 clash-party/dist/
 
-# Appliance image builder work & output directories
+# Appliance image builder work, cache & output directories
+image-builder/.cache/
 image-builder/work/
 image-builder/dist/
 *.img
 *.img.gz
+*.iso
 *.qcow2
 *.vmdk
+*.vhdx
 *.upd
 *.squashfs
 

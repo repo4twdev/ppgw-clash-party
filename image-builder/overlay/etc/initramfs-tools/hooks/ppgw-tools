@@ -7,8 +7,21 @@ esac
 
 . /usr/share/initramfs-tools/hook-functions
 
-for bin in sfdisk partx growpart e2fsck resize2fs blkid; do
-  if command -v "$bin" >/dev/null 2>&1; then
-    copy_exec "$(command -v "$bin")" /sbin
+# Copy partitioning, filesystem check/resize, loop/mount, and text utilities
+# needed by /scripts/local-bottom/ppgw-overlay and cloud-guest-utils growpart.
+for bin in \
+  growpart sfdisk sgdisk partx flock blkid losetup lsblk wipefs \
+  e2fsck fsck fsck.ext4 logsave resize2fs \
+  grep sed awk mktemp readlink; do
+  if bin_path="$(command -v "$bin" 2>/dev/null)" && [ -n "$bin_path" ]; then
+    real_bin="$(readlink -f "$bin_path" 2>/dev/null || echo "$bin_path")"
+    case "$real_bin" in
+      */busybox)
+        copy_exec "$bin_path"
+        ;;
+      *)
+        copy_exec "$real_bin" "$bin_path"
+        ;;
+    esac
   fi
 done

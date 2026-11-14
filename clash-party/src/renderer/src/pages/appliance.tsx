@@ -34,10 +34,28 @@ import {
   gatewayApplyConfig,
   gatewayGetStatus,
   getKioskInternalToken,
-  getWebServerPort
+  getWebServerPort,
+  ptyClose,
+  ptyStart,
+  ptyWrite
 } from '@renderer/utils/ipc'
 import { isBrowserMode } from '@renderer/utils/webIpc'
 import type { ISystemStatus } from '../../../shared/gateway'
+
+type TermStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
+
+const ANSI_OSC_RE = new RegExp('\\u001b\\][^\\u0007\\u001b]*(?:\\u0007|\\u001b\\\\)', 'g')
+const ANSI_CSI_RE = new RegExp('\\u001b\\[[0-?]*[ -/]*[@-~]', 'g')
+const ANSI_ESC_RE = new RegExp('\\u001b[@-Z\\\\-_]', 'g')
+
+function sanitizePtyChunk(raw: string): string {
+  return raw
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_ESC_RE, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '')
+}
 
 async function buildApplianceHttpEndpoint(urlPath: string): Promise<{
   url: string
@@ -69,10 +87,11 @@ const AppliancePage: React.FC = () => {
 
   // Embedded Web Terminal state
   const [termOpen, setTermOpen] = useState(false)
-  const [termConnected, setTermConnected] = useState(false)
+  const [termStatus, setTermStatus] = useState<TermStatus>('idle')
+  const [termReconnectSeq, setTermReconnectSeq] = useState(0)
   const [termOutput, setTermOutput] = useState('')
   const [termCmd, setTermCmd] = useState('')
-  const termWsRef = useRef<WebSocket | null>(null)
+  const termSendRef = useRef<((data: string) => void) | null>(null)
   const termPreRef = useRef<HTMLPreElement | null>(null)
 
   const backupInputRef = useRef<HTMLInputElement | null>(null)
@@ -91,6 +110,12 @@ const AppliancePage: React.FC = () => {
 
   useEffect(() => {
     void refreshStatus()
+    const timer = window.setInterval(() => {
+      void gatewayGetStatus()
+        .then((st) => setStatus(st))
+        .catch(() => {})
+    }, 5000)
+    return () => window.clearInterval(timer)
   }, [refreshStatus])
 
   useEffect(() => {
@@ -101,56 +126,172 @@ const AppliancePage: React.FC = () => {
 
   useEffect(() => {
     if (!termOpen) {
-      termWsRef.current?.close()
-      termWsRef.current = null
-      setTermConnected(false)
+      termSendRef.current = null
+      setTermStatus('idle')
       return
     }
 
     let cancelled = false
-    void (async () => {
-      let wsUrl: string
-      if (isBrowserMode) {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        wsUrl = `${proto}//${window.location.host}/ws/pty`
-      } else {
-        const [port, token] = await Promise.all([getWebServerPort(), getKioskInternalToken()])
-        wsUrl = `ws://127.0.0.1:${port}/ws/pty?kioskToken=${encodeURIComponent(token)}`
-      }
-      if (cancelled) return
+    let cleanupSession: (() => void) | null = null
+    setTermStatus('connecting')
 
-      const socket = new WebSocket(wsUrl)
-      termWsRef.current = socket
-      socket.onopen = () => {
-        setTermConnected(true)
-        setTermOutput((prev) => prev + '[Connected to local gateway shell]\n')
+    const appendOutput = (chunk: string): void => {
+      const clean = sanitizePtyChunk(chunk)
+      if (!clean) return
+      setTermOutput((prev) => (prev + clean).slice(-64000))
+    }
+
+    const startOverIpc = async (): Promise<void> => {
+      const sessionId = `pty-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const offOut = window.electron.ipcRenderer.on('ptyOutput', (_ev, payload) => {
+        const msg = payload as { sessionId?: string; data?: string } | undefined
+        if (!cancelled && msg?.sessionId === sessionId && typeof msg.data === 'string') {
+          appendOutput(msg.data)
+        }
+      })
+      const offExit = window.electron.ipcRenderer.on('ptyExit', (_ev, payload) => {
+        const msg = payload as { sessionId?: string; code?: number } | undefined
+        if (!cancelled && msg?.sessionId === sessionId) {
+          termSendRef.current = null
+          setTermStatus('disconnected')
+          appendOutput(`\n[终端会话已退出 (code ${msg.code ?? 0})]\n`)
+        }
+      })
+
+      cleanupSession = () => {
+        offOut()
+        offExit()
+        termSendRef.current = null
+        void ptyClose(sessionId).catch(() => {})
       }
-      socket.onmessage = (ev) => {
+
+      try {
+        await ptyStart(sessionId)
+        if (cancelled) {
+          cleanupSession()
+          return
+        }
+        termSendRef.current = (input: string) => {
+          void ptyWrite(sessionId, input).catch(() => {})
+        }
+        setTermStatus('connected')
+        appendOutput('[已连接本地网关终端]\n')
+      } catch (err) {
+        offOut()
+        offExit()
+        cleanupSession = null
+        if (!cancelled) {
+          setTermStatus('error')
+          appendOutput(
+            `\n[终端连接失败: ${err instanceof Error ? err.message : String(err)}]\n`
+          )
+        }
+      }
+    }
+
+    if (!isBrowserMode) {
+      void startOverIpc()
+    } else {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const wsUrl = `${proto}//${window.location.host}/ws/pty`
+      let opened = false
+      let fallbackTriggered = false
+      let socket: WebSocket | null = null
+
+      const triggerIpcFallback = (): void => {
+        if (cancelled || fallbackTriggered) return
+        fallbackTriggered = true
         try {
-          const parsed = JSON.parse(String(ev.data)) as { type?: string; data?: string }
-          if (parsed.type === 'output' && typeof parsed.data === 'string') {
-            setTermOutput((prev) => (prev + parsed.data!).slice(-64000))
-          }
+          socket?.close()
         } catch {
           // ignore
         }
+        socket = null
+        void startOverIpc()
       }
-      socket.onclose = () => {
-        setTermConnected(false)
+
+      try {
+        socket = new WebSocket(wsUrl)
+        const connectTimer = window.setTimeout(() => {
+          if (!opened) {
+            triggerIpcFallback()
+          }
+        }, 4000)
+
+        cleanupSession = () => {
+          window.clearTimeout(connectTimer)
+          termSendRef.current = null
+          try {
+            socket?.close()
+          } catch {
+            // ignore
+          }
+          socket = null
+        }
+
+        socket.onopen = () => {
+          window.clearTimeout(connectTimer)
+          if (cancelled) return
+          opened = true
+          termSendRef.current = (input: string) => {
+            if (socket && socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: 'input', data: input }))
+            }
+          }
+          setTermStatus('connected')
+          appendOutput('[已连接本地网关终端]\n')
+        }
+
+        socket.onmessage = (ev) => {
+          try {
+            const parsed = JSON.parse(String(ev.data)) as {
+              type?: string
+              data?: string
+              code?: number
+            }
+            if (parsed.type === 'output' && typeof parsed.data === 'string') {
+              appendOutput(parsed.data)
+            } else if (parsed.type === 'exit') {
+              termSendRef.current = null
+              setTermStatus('disconnected')
+              appendOutput(`\n[终端会话已退出 (code ${parsed.code ?? 0})]\n`)
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        }
+
+        socket.onerror = () => {
+          window.clearTimeout(connectTimer)
+          if (!opened) {
+            triggerIpcFallback()
+          }
+        }
+
+        socket.onclose = () => {
+          window.clearTimeout(connectTimer)
+          if (cancelled || fallbackTriggered) return
+          if (!opened) {
+            triggerIpcFallback()
+            return
+          }
+          termSendRef.current = null
+          setTermStatus('disconnected')
+          appendOutput('\n[终端连接已断开]\n')
+        }
+      } catch {
+        triggerIpcFallback()
       }
-    })()
+    }
 
     return () => {
       cancelled = true
-      termWsRef.current?.close()
-      termWsRef.current = null
+      cleanupSession?.()
     }
-  }, [termOpen])
+  }, [termOpen, termReconnectSeq])
 
   const sendTermInput = (input: string): void => {
-    if (termWsRef.current && termWsRef.current.readyState === WebSocket.OPEN) {
-      termWsRef.current.send(JSON.stringify({ type: 'input', data: input }))
-    }
+    termSendRef.current?.(input)
   }
 
   const handleSaveAdminAcl = async (): Promise<void> => {
@@ -418,19 +559,49 @@ const AppliancePage: React.FC = () => {
               <IoTerminalOutline className="text-primary text-xl" />
               <span className="text-sm font-bold">三、内置网关交互式终端 (Web PTY Shell)</span>
               {termOpen && (
-                <Chip size="sm" color={termConnected ? 'success' : 'warning'} variant="flat">
-                  {termConnected ? '已连接 PTY' : '连接中...'}
+                <Chip
+                  size="sm"
+                  color={
+                    termStatus === 'connected'
+                      ? 'success'
+                      : termStatus === 'connecting'
+                        ? 'warning'
+                        : termStatus === 'error'
+                          ? 'danger'
+                          : 'default'
+                  }
+                  variant="flat"
+                >
+                  {termStatus === 'connected'
+                    ? '已连接 PTY'
+                    : termStatus === 'connecting'
+                      ? '连接中...'
+                      : termStatus === 'error'
+                        ? '连接失败'
+                        : '已断开'}
                 </Chip>
               )}
             </div>
-            <Button
-              size="sm"
-              color={termOpen ? 'danger' : 'primary'}
-              variant="flat"
-              onPress={() => setTermOpen((v) => !v)}
-            >
-              {termOpen ? '关闭终端会话' : '打开本地终端'}
-            </Button>
+            <div className="flex items-center gap-2">
+              {termOpen && (termStatus === 'disconnected' || termStatus === 'error') && (
+                <Button
+                  size="sm"
+                  color="primary"
+                  variant="flat"
+                  onPress={() => setTermReconnectSeq((n) => n + 1)}
+                >
+                  重新连接
+                </Button>
+              )}
+              <Button
+                size="sm"
+                color={termOpen ? 'danger' : 'primary'}
+                variant="flat"
+                onPress={() => setTermOpen((v) => !v)}
+              >
+                {termOpen ? '关闭终端会话' : '打开本地终端'}
+              </Button>
+            </div>
           </div>
 
           {termOpen && (

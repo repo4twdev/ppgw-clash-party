@@ -88,7 +88,6 @@ const EditInfoModal: React.FC<Props> = (props) => {
         useProxy: values.useProxy,
         userAgent: values.userAgent,
         authToken: values.authToken,
-        substore: values.substore,
         allowFixedInterval: values.allowFixedInterval,
         updateTimeout: values.updateTimeout
       })
@@ -128,7 +127,6 @@ const EditInfoModal: React.FC<Props> = (props) => {
     values.useProxy,
     values.userAgent,
     values.authToken,
-    values.substore,
     values.allowFixedInterval,
     values.updateTimeout
   ])

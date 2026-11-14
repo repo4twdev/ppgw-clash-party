@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     grub-efi-amd64-bin \
     mtools \
     xorriso \
+    cpio \
     qemu-utils \
     gzip \
     xz-utils \

@@ -50,7 +50,10 @@ const BasePage = forwardRef<HTMLDivElement, Props>((props, ref) => {
           <div className="title min-w-0 h-full truncate whitespace-nowrap text-lg leading-8">
             {props.title}
           </div>
-          <div style={{ marginRight: overlayWidth }} className="header flex gap-1 h-full">
+          <div
+            style={{ marginRight: overlayWidth }}
+            className="header flex items-center shrink-0 gap-1 h-full"
+          >
             {props.header}
             <Button
               size="sm"

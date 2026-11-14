@@ -137,7 +137,7 @@ if (isBrowserMode) {
         e.preventDefault()
         quitApp()
       }
-      if (e.key === 'Escape' && process.env.PPGW_KIOSK !== '1') {
+      if (e.key === 'Escape' && !window.electron?.process?.isKiosk) {
         e.preventDefault()
         window.close()
       }

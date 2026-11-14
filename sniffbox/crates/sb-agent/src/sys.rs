@@ -95,7 +95,12 @@ impl AgentEnv {
             self.resolve_path("/data/upgrade"),
             self.resolve_path("/tmp"),
         ] {
-            fs::create_dir_all(d)?;
+            fs::create_dir_all(&d)?;
+            #[cfg(unix)]
+            if d != self.resolve_path("/tmp") {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o755));
+            }
         }
         Ok(())
     }
@@ -122,18 +127,46 @@ impl AgentEnv {
         let network = self.load_network_config();
         let default_route = read_default_route();
 
-        // Pick active interface: default route iface, else br0 if up, else first NIC with IPv4
-        let active_nic = default_route
-            .as_ref()
-            .and_then(|(iface, _)| nics.iter().find(|n| &n.name == iface))
+        let configured_iface: Option<String> = if network.mode == "bridge" {
+            Some("br0".to_string())
+        } else if !network.primary_nic.trim().is_empty() {
+            Some(network.primary_nic.trim().to_string())
+        } else {
+            nics.iter()
+                .find(|n| n.is_physical)
+                .map(|n| n.name.clone())
+        };
+
+        // Pick active interface: configured iface with IPv4, else default-route iface with IPv4,
+        // else br0 with IPv4, else any NIC with IPv4, else configured iface / first NIC.
+        let active_nic = configured_iface
+            .as_deref()
+            .and_then(|ci| nics.iter().find(|n| n.name == ci && !n.ipv4.is_empty()))
+            .or_else(|| {
+                default_route
+                    .as_ref()
+                    .and_then(|(iface, _)| nics.iter().find(|n| &n.name == iface && !n.ipv4.is_empty()))
+            })
             .or_else(|| nics.iter().find(|n| n.name == "br0" && !n.ipv4.is_empty()))
             .or_else(|| nics.iter().find(|n| !n.ipv4.is_empty()))
+            .or_else(|| configured_iface.as_deref().and_then(|ci| nics.iter().find(|n| n.name == ci)))
             .or_else(|| nics.first());
 
         let active_interface = active_nic.map(|n| n.name.clone());
         let active_ipv4 = active_nic.and_then(|n| n.ipv4.first().cloned());
         let active_mac = active_nic.map(|n| n.mac.clone());
-        let active_gateway = default_route.map(|(_, gw)| gw);
+        let active_gateway = default_route
+            .and_then(|(_, gw)| (!gw.is_empty()).then_some(gw))
+            .or_else(|| {
+                if network.ipv4_mode == "static"
+                    && !network.ipv4_gateway.trim().is_empty()
+                    && active_ipv4.is_some()
+                {
+                    Some(network.ipv4_gateway.trim().to_string())
+                } else {
+                    None
+                }
+            });
 
         SystemStatus {
             version: AGENT_VERSION.into(),
@@ -203,13 +236,13 @@ impl AgentEnv {
 
             if cold_restart {
                 let _ = Command::new("systemctl")
-                    .args(["restart", "ppgw-sniffbox.service"])
+                    .args(["--no-block", "restart", "ppgw-sniffbox.service"])
                     .status();
             } else {
                 // Send SIGHUP to running sniffbox process for zero-drop hot reload
                 if !sighup_process_by_comm("sniffbox") {
                     let _ = Command::new("systemctl")
-                        .args(["reload-or-restart", "ppgw-sniffbox.service"])
+                        .args(["--no-block", "reload-or-restart", "ppgw-sniffbox.service"])
                         .status();
                 }
             }
@@ -265,18 +298,98 @@ impl AgentEnv {
         }
 
         if !self.dry_run {
+            let _ = Command::new("systemctl")
+                .args(["start", "systemd-networkd.service"])
+                .status();
+
+            // Bring physical ports administratively UP so carrier detection and networkd work reliably
+            bring_physical_nics_up();
+
             // If switching away from bridge mode, delete stale br0 link if present
             if net.mode != "bridge" {
                 let _ = Command::new("ip").args(["link", "del", "br0"]).status();
             }
+
+            let target_iface = if net.mode == "bridge" {
+                "br0".to_string()
+            } else if !net.primary_nic.trim().is_empty() {
+                net.primary_nic.trim().to_string()
+            } else if let Some(first) = phys.first() {
+                first.clone()
+            } else {
+                "eth0".to_string()
+            };
+
             let _ = Command::new("networkctl").arg("reload").status();
-            let _ = Command::new("networkctl").arg("reconfigure").args(
-                if net.mode == "bridge" {
-                    vec!["br0".to_string()]
-                } else {
-                    phys.clone()
-                },
-            ).status();
+            let _ = Command::new("ip")
+                .args(["link", "set", "dev", &target_iface, "up"])
+                .status();
+
+            let mut reconf_targets = phys.clone();
+            if !reconf_targets.contains(&target_iface) {
+                reconf_targets.push(target_iface.clone());
+            }
+            if !reconf_targets.is_empty() {
+                let _ = Command::new("networkctl")
+                    .arg("reconfigure")
+                    .args(&reconf_targets)
+                    .status();
+            }
+
+            // Wait briefly (up to ~1.5s) for systemd-networkd netlink address assignment to converge
+            let expected_static = net.ipv4_address.trim();
+            for _ in 0..15 {
+                let addrs = query_ip_addrs();
+                let has_expected = addrs
+                    .get(&target_iface)
+                    .map(|(v4, _)| {
+                        if net.ipv4_mode == "static" && !expected_static.is_empty() {
+                            v4.iter().any(|a| a == expected_static)
+                        } else {
+                            !v4.is_empty()
+                        }
+                    })
+                    .unwrap_or(false);
+                if has_expected {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+
+            // Deterministic kernel fallback if static IPv4 was still not applied by systemd-networkd
+            if net.ipv4_mode == "static" && !expected_static.is_empty() {
+                let still_missing = !query_ip_addrs()
+                    .get(&target_iface)
+                    .map(|(v4, _)| v4.iter().any(|a| a == expected_static))
+                    .unwrap_or(false);
+                if still_missing {
+                    let _ = Command::new("ip")
+                        .args(["link", "set", "dev", &target_iface, "up"])
+                        .status();
+                    let _ = Command::new("ip")
+                        .args(["-4", "addr", "flush", "dev", &target_iface])
+                        .status();
+                    let _ = Command::new("ip")
+                        .args(["-4", "addr", "replace", expected_static, "dev", &target_iface])
+                        .status();
+                    let gw = net.ipv4_gateway.trim();
+                    if !gw.is_empty() {
+                        let _ = Command::new("ip")
+                            .args([
+                                "-4",
+                                "route",
+                                "replace",
+                                "default",
+                                "via",
+                                gw,
+                                "dev",
+                                &target_iface,
+                                "onlink",
+                            ])
+                            .status();
+                    }
+                }
+            }
         }
 
         Ok(ApplyResult {
@@ -521,7 +634,38 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
         let _ = f.sync_all();
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Explicitly set 0644 regardless of service UMask so unprivileged daemons
+        // such as systemd-networkd (User=systemd-network) can always read rendered units.
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    }
     fs::rename(&tmp, path).map_err(|e| format!("rename -> {}: {e}", path.display()))
+}
+
+fn bring_physical_nics_up() {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name == "lo"
+            || name.starts_with("veth")
+            || name.starts_with("docker")
+            || name.starts_with("tun")
+        {
+            continue;
+        }
+        let base = ent.path();
+        let is_bridge = base.join("bridge").is_dir();
+        let is_physical = base.join("device").exists() && !is_bridge;
+        if is_physical {
+            let _ = Command::new("ip")
+                .args(["link", "set", "dev", &name, "up"])
+                .status();
+        }
+    }
 }
 
 fn ensure_policy_routing() {
@@ -785,6 +929,22 @@ mod tests {
         env.apply_network(net).expect("apply network");
         assert!(env.networkd_dir().join("10-ppgw-br0.netdev").is_file());
         assert!(env.networkd_dir().join("12-ppgw-br0.network").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let netdev_mode = fs::metadata(env.networkd_dir().join("10-ppgw-br0.netdev"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let network_mode = fs::metadata(env.networkd_dir().join("12-ppgw-br0.network"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(netdev_mode, 0o644, "netdev must be world-readable for systemd-networkd");
+            assert_eq!(network_mode, 0o644, "network must be world-readable for systemd-networkd");
+        }
 
         // 3. Export & Import backup
         let archive = env.export_backup().expect("export backup");

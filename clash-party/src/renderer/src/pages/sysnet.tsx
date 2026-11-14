@@ -148,13 +148,18 @@ const SysnetPage: React.FC = () => {
           <div>
             <p className="text-xs text-foreground-500">当前生效管理 IPv4</p>
             <p className="text-lg font-bold text-primary font-mono mt-0.5">
-              {status?.active_ipv4 || '获取中 / DHCP'}
+              {status?.active_ipv4 ||
+                ((status?.network?.ipv4_mode ?? form.ipv4_mode) === 'dhcp'
+                  ? '未获取到 IP (无 DHCP)'
+                  : status?.network?.ipv4_mode === 'static' && status?.network?.ipv4_address
+                    ? `${status.network.ipv4_address} (正在同步网卡)`
+                    : '待应用静态 IP')}
             </p>
           </div>
           <div>
             <p className="text-xs text-foreground-500">上级主路由网关</p>
             <p className="text-base font-semibold font-mono mt-0.5">
-              {status?.active_gateway || form.ipv4_gateway || '自动路由'}
+              {status?.active_gateway || status?.network?.ipv4_gateway || form.ipv4_gateway || '自动路由'}
             </p>
           </div>
           <div>

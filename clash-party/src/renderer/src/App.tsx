@@ -104,7 +104,7 @@ const App: React.FC = () => {
   }, [navigate])
 
   const setTitlebar = useCallback((): void => {
-    if (!useWindowFrame && platform !== 'darwin') {
+    if (!useWindowFrame && platform !== 'darwin' && !window.electron?.process?.isKiosk) {
       const options = { height: 47 } as TitleBarOverlayOptions
       try {
         options.color = window.getComputedStyle(document.documentElement).backgroundColor
@@ -239,7 +239,7 @@ const App: React.FC = () => {
               <SiderCards iconOnly expanded={siderExpandedOnHover} />
             </Suspense>
             <div className="pt-2 pb-4 flex shrink-0 flex-col space-y-2">
-              <div className="px-2 flex justify-center">
+              <div className="px-2 flex justify-center app-nodrag">
                 <OutboundModeSwitcher iconOnly expanded={siderExpandedOnHover} />
               </div>
               <SiderItem
@@ -278,7 +278,7 @@ const App: React.FC = () => {
                 </Button>
               </div>
             </div>
-            <div className="mt-2 mx-2">
+            <div className="mt-2 mx-2 app-nodrag">
               <OutboundModeSwitcher />
             </div>
             <Suspense fallback={null}>

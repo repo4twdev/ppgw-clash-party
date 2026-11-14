@@ -15,7 +15,9 @@ import {
   LOCAL_SHARED_CONFIG_KEYS
 } from '../../shared/local-config'
 import type { LocalSharedConfig } from '../local/compiler'
+import { BrowserWindow } from 'electron'
 import { getAppConfig, patchAppConfig } from './app'
+import { broadcastWebEvent } from '../webserver/eventBus'
 
 async function isLocalProfileActive(): Promise<boolean> {
   const { getProfileConfig, getProfileItem } = await import('./profile')
@@ -78,7 +80,7 @@ export async function getControledMihomoConfig(force = false): Promise<Partial<I
     }
     for (const key of LOCAL_GENERAL_CONFIG_KEYS) {
       const value = controledMihomoConfig[key]
-      if (value !== undefined) {
+      if (value !== undefined && (localConfig as Record<string, unknown>)[key] === undefined) {
         ;(localConfig as Record<string, unknown>)[key] = structuredClone(value)
       }
     }
@@ -106,6 +108,7 @@ export async function patchControledMihomoConfig(patch: Partial<IMihomoConfig>):
       const { patchLocalModules } = await import('../local/service')
       await patchLocalModules(patch)
       if (patch['log-level']) await startMihomoLogs()
+      broadcastWebEvent('controledMihomoConfigUpdated')
       return
     }
     const {
@@ -198,6 +201,11 @@ export async function patchControledMihomoConfig(patch: Partial<IMihomoConfig>):
         controledMihomoLogger.warn('Failed to restart log stream after log-level change', error)
       }
     }
+
+    for (const window of BrowserWindow.getAllWindows()) {
+      window.webContents.send('controledMihomoConfigUpdated')
+    }
+    broadcastWebEvent('controledMihomoConfigUpdated')
 
     try {
       const { scheduleRuntimeConfigUpload } = await import('../resolve/gistApi')

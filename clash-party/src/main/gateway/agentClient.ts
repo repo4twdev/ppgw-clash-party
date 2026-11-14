@@ -54,7 +54,7 @@ function collectFallbackStatus(): ISystemStatus {
     const mac = entries[0]?.mac || '00:00:00:00:00:00'
     if (!activeInterface && ipv4.length > 0) {
       activeInterface = name
-      activeIpv4 = entries.find((e) => e.family === 'IPv4')?.address || null
+      activeIpv4 = ipv4[0] || null
       activeMac = mac
     }
     nics.push({

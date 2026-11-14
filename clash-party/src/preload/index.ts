@@ -136,17 +136,6 @@ const validInvokeChannels = [
   'reinitWebdavBackupScheduler',
   'exportLocalBackup',
   'importLocalBackup',
-  // SubStore
-  'startSubStoreFrontendServer',
-  'stopSubStoreFrontendServer',
-  'startSubStoreBackendServer',
-  'stopSubStoreBackendServer',
-  'ensureSubStoreServices',
-  'downloadSubStore',
-  'subStorePort',
-  'subStoreFrontendPort',
-  'subStoreSubs',
-  'subStoreCollections',
   // Theme
   'resolveThemes',
   'fetchThemes',
@@ -205,7 +194,10 @@ const validInvokeChannels = [
   'applianceSetWebPassword',
   'applianceFactoryReset',
   'getKioskInternalToken',
-  'getWebServerPort'
+  'getWebServerPort',
+  'ptyStart',
+  'ptyWrite',
+  'ptyClose'
 ] as const
 
 // 允许的 on/removeListener channels 白名单
@@ -227,7 +219,9 @@ const validListenChannels = [
   'updateDownloadProgress',
   'pluginConfigUpdated',
   'openPluginFile',
-  'dnsOverrideAutoDisabled'
+  'dnsOverrideAutoDisabled',
+  'ptyOutput',
+  'ptyExit'
 ] as const
 
 // 允许的 send channels 白名单
@@ -306,7 +300,8 @@ const electronAPI = {
     }
   },
   process: {
-    platform: process.platform
+    platform: process.platform,
+    isKiosk: process.env.PPGW_KIOSK === '1'
   }
 }
 

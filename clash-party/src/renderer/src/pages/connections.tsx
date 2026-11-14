@@ -299,13 +299,13 @@ const Connections: React.FC = () => {
     <BasePage
       title={t('connections.title')}
       header={
-        <div className="flex">
-          <div className="flex items-center">
-            <span className="mx-1 text-gray-400">
-              ↑ {calcTraffic(connectionsInfo?.uploadTotal ?? 0)}{' '}
+        <div className="flex items-center shrink-0">
+          <div className="flex items-center shrink-0">
+            <span className="mx-1 text-gray-400 whitespace-nowrap shrink-0 tabular-nums text-xs sm:text-sm">
+              ↑ {calcTraffic(connectionsInfo?.uploadTotal ?? 0)}
             </span>
-            <span className="mx-1 text-gray-400">
-              ↓ {calcTraffic(connectionsInfo?.downloadTotal ?? 0)}{' '}
+            <span className="mx-1 text-gray-400 whitespace-nowrap shrink-0 tabular-nums text-xs sm:text-sm">
+              ↓ {calcTraffic(connectionsInfo?.downloadTotal ?? 0)}
             </span>
           </div>
           <Badge
