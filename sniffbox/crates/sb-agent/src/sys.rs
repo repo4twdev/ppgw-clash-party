@@ -87,6 +87,10 @@ impl AgentEnv {
         }
     }
 
+    pub fn sniffbox_disabled_marker_path(&self) -> PathBuf {
+        self.resolve_path("/etc/ppgw/sniffbox_disabled")
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         for d in [
             self.ppgw_dir(),
@@ -210,11 +214,17 @@ impl AgentEnv {
         }
         atomic_write(&self.direct_domains_path(), dom_txt.as_bytes())?;
 
-        // 3. Render & persist /etc/ppgw/ppgw.ini + running snapshot
+        // 3. Render & persist /etc/ppgw/ppgw.ini + sniffbox_disabled marker / running snapshot
         let ini_text = render_ppgw_ini(&gw, ipv6_enabled);
         atomic_write(&self.ppgw_ini_path(), ini_text.as_bytes())?;
-        let snapshot = sb_ppgw::inienv::Ini::parse_lossy(&ini_text).export();
-        let _ = atomic_write(&self.running_snapshot_path(), snapshot.as_bytes());
+        if gw.sniffbox_enable {
+            let _ = fs::remove_file(self.sniffbox_disabled_marker_path());
+            let snapshot = sb_ppgw::inienv::Ini::parse_lossy(&ini_text).export();
+            let _ = atomic_write(&self.running_snapshot_path(), snapshot.as_bytes());
+        } else {
+            atomic_write(&self.sniffbox_disabled_marker_path(), b"1\n")?;
+            let _ = fs::remove_file(self.running_snapshot_path());
+        }
 
         // 4. Render & persist /etc/ppgw/nftables.conf
         let cn_file = self.cn_ipv4_nft_path();
@@ -229,14 +239,20 @@ impl AgentEnv {
             .unwrap_or(1);
         let _ = atomic_write(&self.reload_marker_path(), format!("{now_ts}\n").as_bytes());
 
-        // 6. Execute kernel policy routing + nftables + sniffbox reload/restart when not in dry-run
+        // 6. Execute kernel policy routing + nftables + sniffbox lifecycle orchestration when not in dry-run
         if !self.dry_run {
             ensure_policy_routing();
             run_checked("/usr/sbin/nft", &["-f", &nft_path.to_string_lossy()])?;
 
-            if cold_restart {
+            if !gw.sniffbox_enable {
+                // Stop synchronously so :53 / :1080 / :1081 are released before Mihomo reloads
                 let _ = Command::new("systemctl")
-                    .args(["--no-block", "restart", "ppgw-sniffbox.service"])
+                    .args(["stop", "ppgw-sniffbox.service"])
+                    .status();
+                stop_process_by_comm("sniffbox");
+            } else if !prev.sniffbox_enable || cold_restart {
+                let _ = Command::new("systemctl")
+                    .args(["restart", "ppgw-sniffbox.service"])
                     .status();
             } else {
                 // Send SIGHUP to running sniffbox process for zero-drop hot reload
@@ -248,7 +264,13 @@ impl AgentEnv {
             }
         }
 
-        let reload_type = if cold_restart { "cold_restart" } else { "hot_reload" };
+        let reload_type = if !gw.sniffbox_enable {
+            "mihomo_tproxy"
+        } else if cold_restart {
+            "cold_restart"
+        } else {
+            "hot_reload"
+        };
         Ok(ApplyResult {
             ok: true,
             reload_type: reload_type.into(),
@@ -695,11 +717,11 @@ fn run_checked(bin: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn sighup_process_by_comm(target_comm: &str) -> bool {
+fn find_pids_by_comm(target_comm: &str) -> Vec<i32> {
     let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
+        return Vec::new();
     };
-    let mut signaled = false;
+    let mut pids = Vec::new();
     for ent in entries.flatten() {
         let Ok(pid) = ent.file_name().to_string_lossy().parse::<i32>() else {
             continue;
@@ -711,14 +733,51 @@ fn sighup_process_by_comm(target_comm: &str) -> bool {
         if let Ok(comm) = fs::read_to_string(comm_path)
             && comm.trim() == target_comm
         {
-            unsafe {
-                if libc::kill(pid, libc::SIGHUP) == 0 {
-                    signaled = true;
-                }
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn sighup_process_by_comm(target_comm: &str) -> bool {
+    let mut signaled = false;
+    for pid in find_pids_by_comm(target_comm) {
+        unsafe {
+            if libc::kill(pid, libc::SIGHUP) == 0 {
+                signaled = true;
             }
         }
     }
     signaled
+}
+
+fn stop_process_by_comm(target_comm: &str) {
+    let pids = find_pids_by_comm(target_comm);
+    if pids.is_empty() {
+        return;
+    }
+    for &pid in &pids {
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    for _ in 0..20 {
+        if find_pids_by_comm(target_comm).is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for pid in find_pids_by_comm(target_comm) {
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    for _ in 0..10 {
+        if find_pids_by_comm(target_comm).is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn probe_services(env: &AgentEnv) -> ServiceStates {
@@ -976,5 +1035,54 @@ mod tests {
         let mut bad_upd = upd.clone();
         *bad_upd.last_mut().unwrap() ^= 0xff;
         assert!(env.stage_upgrade(&bad_upd).is_err());
+    }
+
+    #[test]
+    fn sniffbox_toggle_lifecycle_and_legacy_json_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = AgentEnv {
+            root_dir: tmp.path().to_path_buf(),
+            dry_run: true,
+        };
+        env.ensure_dirs().unwrap();
+
+        // Legacy gateway.json without `sniffbox_enable` must default to true
+        atomic_write(&env.gateway_json_path(), br#"{"topology":"static_route","fake_cidr":"7.0.0.0/8"}"#).unwrap();
+        let loaded = env.load_gateway_config();
+        assert!(loaded.sniffbox_enable);
+
+        // Enabling sniffbox creates running snapshot and keeps disabled marker absent
+        let res_on = env.apply_gateway(loaded.clone()).unwrap();
+        assert_eq!(res_on.reload_type, "hot_reload");
+        assert!(env.running_snapshot_path().is_file());
+        assert!(!env.sniffbox_disabled_marker_path().exists());
+
+        // Disabling sniffbox writes disabled marker, removes running snapshot, returns mihomo_tproxy
+        let mut disabled = loaded.clone();
+        disabled.sniffbox_enable = false;
+        assert!(disabled.requires_cold_restart(&loaded));
+        let res_off = env.apply_gateway(disabled.clone()).unwrap();
+        assert_eq!(res_off.reload_type, "mihomo_tproxy");
+        assert!(env.sniffbox_disabled_marker_path().is_file());
+        assert!(!env.running_snapshot_path().exists());
+
+        // Backup export & import preserves sniffbox_enable=false and disabled marker
+        let archive = env.export_backup().unwrap();
+        let tmp2 = tempfile::tempdir().unwrap();
+        let env2 = AgentEnv {
+            root_dir: tmp2.path().to_path_buf(),
+            dry_run: true,
+        };
+        env2.import_backup(&archive).unwrap();
+        assert!(!env2.load_gateway_config().sniffbox_enable);
+        assert!(env2.sniffbox_disabled_marker_path().is_file());
+
+        // Re-enabling sniffbox removes disabled marker and restores running snapshot
+        let mut reenabled = disabled.clone();
+        reenabled.sniffbox_enable = true;
+        let res_back = env2.apply_gateway(reenabled).unwrap();
+        assert_eq!(res_back.reload_type, "cold_restart");
+        assert!(!env2.sniffbox_disabled_marker_path().exists());
+        assert!(env2.running_snapshot_path().is_file());
     }
 }

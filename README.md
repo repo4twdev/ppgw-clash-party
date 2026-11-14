@@ -6,6 +6,7 @@
 
 1. **纯粹 Mihomo Smart 单一出口数据面 (`sniffbox` × `mihomo-smart`)**
    - 移除传统 `ovpn` / `free` / 外部 `socks5` 历史分支，`sniffbox` 接管局域网 `0.0.0.0:53` 高并发 DNS 与 `nftables` `TPROXY`（TCP + UDP），出口固定指向本机沙盒化的 Clash Party **Smart 内核 (`mihomo-smart` + 预置离线 LightGBM `Model.bin`，同时内置 `mihomo` 正式版 / `mihomo-alpha` 预览版可随时切换)**（`127.0.0.1:1080`, `routing-mark: 255`），双方共享 `/tmp/ppgw-mihomo.sock` 控制套接字。
+   - **支持运行时动态切换透明数据面引擎**：可在 Web / Kiosk 控制台「透明网关引擎」页面一键关闭 `sniffbox`，由 Mihomo 直接接管 `0.0.0.0:53` DNS 与 `127.0.0.1:1081` `TPROXY`，原生透传局域网客户端真实源 IP 以完整恢复 `SRC-IP-CIDR` 分流规则。
    - **双拓扑模式自由切换**：
      - **主路由静态路由 / 纯 FakeIP 模式（默认）**：主路由写静态路由将 `fake_cidr` (`7.0.0.0/8` / `198.18.0.0/15`) 指回本网关，国内直连流量走主路由硬件转发，不经过旁路由 CPU。
      - **独立旁路由模式（CN 域名前置分流）**：免改主路由静态路由表，`sniffbox` 在 `:53` 前置匹配 `GeoSite.dat` 及自定义直连域名返回真实国内 IP，非 CN 域名返回 FakeIP。

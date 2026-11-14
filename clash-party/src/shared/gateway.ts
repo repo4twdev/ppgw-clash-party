@@ -6,6 +6,7 @@ export type Ipv4Mode = 'dhcp' | 'static'
 export type Ipv6Mode = 'disabled' | 'slaac' | 'dhcpv6' | 'static'
 
 export interface IGatewayConfig {
+  sniffbox_enable: boolean
   topology: GatewayTopology
   cn_dns: string
   direct_domains: string[]
@@ -109,6 +110,7 @@ export interface IWebAuthStatus {
 }
 
 export const DEFAULT_GATEWAY_CONFIG: IGatewayConfig = {
+  sniffbox_enable: true,
   topology: 'static_route',
   cn_dns: '223.5.5.5:53',
   direct_domains: [],

@@ -2,9 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GatewayConfig {
+    /// Enable Rust sniffbox transparent data plane; when false, Mihomo native TPROXY takes over :53 & :1081
+    #[serde(default = "default_true")]
+    pub sniffbox_enable: bool,
     /// "static_route" (default) or "standalone"
     pub topology: String,
     /// Upstream domestic DNS used in standalone mode (e.g. "223.5.5.5:53")
@@ -53,6 +60,7 @@ pub struct GatewayConfig {
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
+            sniffbox_enable: true,
             topology: "static_route".into(),
             cn_dns: "223.5.5.5:53".into(),
             direct_domains: Vec::new(),
@@ -85,7 +93,8 @@ impl GatewayConfig {
     /// Returns true if transitioning from `prev` to `self` requires restarting sniffbox
     /// rather than sending SIGHUP hot-reload.
     pub fn requires_cold_restart(&self, prev: &Self) -> bool {
-        self.fake_cidr.trim() != prev.fake_cidr.trim()
+        self.sniffbox_enable != prev.sniffbox_enable
+            || self.fake_cidr.trim() != prev.fake_cidr.trim()
             || self.udp_max_sessions != prev.udp_max_sessions
             || self.udp_enable != prev.udp_enable
             || self.net_rec != prev.net_rec

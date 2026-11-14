@@ -200,14 +200,22 @@ function isSocketMissingError(err: unknown): boolean {
 function saveFallbackGatewayConfig(cfg: IGatewayConfig): IApplyResult {
   const prev = readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
   const cold =
+    prev.sniffbox_enable !== cfg.sniffbox_enable ||
     prev.fake_cidr !== cfg.fake_cidr ||
     prev.udp_enable !== cfg.udp_enable ||
     prev.udp_max_sessions !== cfg.udp_max_sessions ||
     prev.net_rec !== cfg.net_rec
   writeFallbackJson('gateway.json', cfg)
+  const reloadType = isDockerMode()
+    ? 'acl_updated'
+    : cfg.sniffbox_enable === false
+      ? 'mihomo_tproxy'
+      : cold
+        ? 'cold_restart'
+        : 'hot_sighup'
   return {
     ok: true,
-    reload_type: isDockerMode() ? 'acl_updated' : cold ? 'cold_restart' : 'hot_sighup',
+    reload_type: reloadType,
     message: isDockerMode()
       ? 'Container security configuration saved'
       : 'Saved in development fallback mode (sb-agent socket not running)'
@@ -219,7 +227,11 @@ export async function agentGetStatus(): Promise<ISystemStatus> {
     return collectFallbackStatus()
   }
   try {
-    return await agentJson<ISystemStatus>('GET', '/v1/status')
+    const res = await agentJson<ISystemStatus>('GET', '/v1/status')
+    return {
+      ...res,
+      gateway: { ...DEFAULT_GATEWAY_CONFIG, ...(res.gateway || {}) }
+    }
   } catch (err) {
     if (isSocketMissingError(err)) {
       return collectFallbackStatus()
@@ -233,7 +245,8 @@ export async function agentGetGatewayConfig(): Promise<IGatewayConfig> {
     return readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
   }
   try {
-    return await agentJson<IGatewayConfig>('GET', '/v1/gateway')
+    const raw = await agentJson<Partial<IGatewayConfig>>('GET', '/v1/gateway')
+    return { ...DEFAULT_GATEWAY_CONFIG, ...raw }
   } catch (err) {
     if (isSocketMissingError(err)) {
       return readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
@@ -535,6 +548,12 @@ export async function agentImportBackup(tarGz: Buffer): Promise<IApplyResult> {
   if (isDockerMode()) {
     return await importBackupLocal(tarGz)
   }
+  const { hasCoreProcess, stopCore } = await import('../core/manager')
+  const wasRunning = hasCoreProcess()
+  if (wasRunning) {
+    await stopCore(true).catch(() => {})
+  }
+  let restoredLocally = false
   try {
     const res = await requestUnixSocket('POST', '/v1/backup/import', tarGz, 'application/gzip', 60000)
     const parsed = JSON.parse(res.body.toString('utf-8')) as IApplyResult & { error?: string }
@@ -544,9 +563,14 @@ export async function agentImportBackup(tarGz: Buffer): Promise<IApplyResult> {
     return parsed
   } catch (err) {
     if (isSocketMissingError(err)) {
+      restoredLocally = true
       return await importBackupLocal(tarGz)
     }
     throw err
+  } finally {
+    if (!restoredLocally) {
+      await reloadInMemoryConfigsAndRestartCore(wasRunning).catch(() => {})
+    }
   }
 }
 

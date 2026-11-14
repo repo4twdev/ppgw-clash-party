@@ -152,7 +152,7 @@ render_dashboard() {
 
   if [[ -n "${status_json}" ]] && command -v jq >/dev/null 2>&1; then
     local hostname kernel uptime_secs active_if active_ip active_gw net_mode ipv4_mode cfg_ip cfg_dns
-    local sb_run mh_run ssh_run
+    local sb_en sb_run mh_run ssh_run
     hostname="$(jq -r '.hostname // "ppgw-gateway"' <<<"${status_json}")"
     kernel="$(jq -r '.kernel // "-"' <<<"${status_json}")"
     uptime_secs="$(jq -r '.uptime_secs // 0' <<<"${status_json}")"
@@ -163,6 +163,7 @@ render_dashboard() {
     ipv4_mode="$(jq -r '.network.ipv4_mode // "dhcp"' <<<"${status_json}")"
     cfg_ip="$(jq -r '.network.ipv4_address // ""' <<<"${status_json}")"
     cfg_dns="$(jq -r '(.network.ipv4_dns // []) | join(", ")' <<<"${status_json}")"
+    sb_en="$(jq -r 'if .gateway.sniffbox_enable == false then "false" else "true" end' <<<"${status_json}")"
     sb_run="$(jq -r '.services.sniffbox_running // false' <<<"${status_json}")"
     mh_run="$(jq -r '.services.mihomo_running // false' <<<"${status_json}")"
     ssh_run="$(jq -r '.services.ssh_running // false' <<<"${status_json}")"
@@ -180,9 +181,19 @@ render_dashboard() {
     fi
 
     local sb_badge="${C_RED}STOPPED${C_RESET}"
-    [[ "${sb_run}" == "true" ]] && sb_badge="${C_GREEN}RUNNING${C_RESET}"
+    if [[ "${sb_en}" == "false" ]]; then
+      sb_badge="${C_DIM}DISABLED${C_RESET}"
+    elif [[ "${sb_run}" == "true" ]]; then
+      sb_badge="${C_GREEN}RUNNING${C_RESET}"
+    fi
     local mh_badge="${C_RED}STOPPED${C_RESET}"
-    [[ "${mh_run}" == "true" ]] && mh_badge="${C_GREEN}RUNNING${C_RESET}"
+    if [[ "${mh_run}" == "true" ]]; then
+      if [[ "${sb_en}" == "false" ]]; then
+        mh_badge="${C_GREEN}TPROXY :1081${C_RESET}"
+      else
+        mh_badge="${C_GREEN}RUNNING${C_RESET}"
+      fi
+    fi
     local web_badge="${C_YELLOW}STARTING${C_RESET}"
     [[ "${web_up}" -eq 1 ]] && web_badge="${C_GREEN}LISTENING :80${C_RESET}"
     local ssh_badge="${C_DIM}DISABLED${C_RESET}"

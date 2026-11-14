@@ -1,13 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { Button, Card, CardBody, Chip, Spinner, Tab, Tabs } from '@heroui/react'
-import { IoAlertCircleOutline, IoOpenOutline, IoRefreshOutline } from 'react-icons/io5'
+import {
+  IoAlertCircleOutline,
+  IoOpenOutline,
+  IoRefreshOutline,
+  IoShieldCheckmarkOutline
+} from 'react-icons/io5'
 import BasePage from '@renderer/components/base/base-page'
+import { gatewayGetConfig } from '@renderer/utils/ipc'
 import { isBrowserMode } from '@renderer/utils/webIpc'
 
 type SbWebSection = 'netrec' | 'probe' | 'tunnel'
-type SbWebStatus = 'checking' | 'ready' | 'offline'
+type SbWebStatus = 'checking' | 'ready' | 'offline' | 'disabled'
 
 const SbWebPage: React.FC = () => {
+  const navigate = useNavigate()
   const [section, setSection] = useState<SbWebSection>('netrec')
   const [reloadKey, setReloadKey] = useState(0)
   const [status, setStatus] = useState<SbWebStatus>('checking')
@@ -30,6 +38,18 @@ const SbWebPage: React.FC = () => {
 
     const probe = async (): Promise<void> => {
       try {
+        try {
+          const gwCfg = await gatewayGetConfig()
+          if (gwCfg.sniffbox_enable === false) {
+            if (!cancelled) {
+              setStatus('disabled')
+            }
+            return
+          }
+        } catch {
+          // If gateway config fails to load, continue probing 127.0.0.1:17880 directly
+        }
+
         if (isBrowserMode) {
           const res = await fetch('/api/sbweb/health', {
             cache: 'no-store',
@@ -102,13 +122,23 @@ const SbWebPage: React.FC = () => {
           <Chip
             size="sm"
             variant="flat"
-            color={status === 'ready' ? 'success' : status === 'checking' ? 'default' : 'warning'}
+            color={
+              status === 'ready'
+                ? 'success'
+                : status === 'disabled'
+                  ? 'secondary'
+                  : status === 'checking'
+                    ? 'default'
+                    : 'warning'
+            }
           >
             {status === 'ready'
               ? 'Loopback 127.0.0.1:17880'
-              : status === 'checking'
-                ? '正在检测 127.0.0.1:17880'
-                : 'Sniffbox 未连接'}
+              : status === 'disabled'
+                ? 'Mihomo TPROXY 模式'
+                : status === 'checking'
+                  ? '正在检测 127.0.0.1:17880'
+                  : 'Sniffbox 未连接'}
           </Chip>
 
           <Button
@@ -141,6 +171,31 @@ const SbWebPage: React.FC = () => {
             <Spinner size="md" />
             <span className="text-sm">正在连接 Sniffbox Telemetry (127.0.0.1:17880)...</span>
           </div>
+        )}
+        {status === 'disabled' && (
+          <Card className="max-w-lg mx-4">
+            <CardBody className="flex flex-col items-center text-center gap-3 p-6">
+              <IoShieldCheckmarkOutline className="text-4xl text-secondary" />
+              <div className="text-base font-semibold">
+                当前运行于 Mihomo 原生 TPROXY 模式（Sniffbox 已关闭）
+              </div>
+              <div className="text-sm text-default-500 leading-relaxed">
+                当前由 Mihomo 直接接管局域网 <code className="text-xs">:53</code> DNS 与{' '}
+                <code className="text-xs">:1081</code> TPROXY 流量，局域网设备真实源 IP
+                已原生透传至内核（支持 <code className="text-xs">SRC-IP-CIDR</code> 分流规则）。
+                你可在「连接」与「流量统计」页面查看客户端实时连接明细；如需使用 Sniffbox
+                域名级审计、探测或 Cloudflared 隧道，可前往「透明网关引擎」重新开启 Sniffbox。
+              </div>
+              <div className="flex items-center gap-2 mt-1">
+                <Button size="sm" variant="flat" onPress={() => navigate('/connections')}>
+                  查看实时连接
+                </Button>
+                <Button size="sm" color="primary" onPress={() => navigate('/gateway')}>
+                  前往透明网关引擎
+                </Button>
+              </div>
+            </CardBody>
+          </Card>
         )}
         {status === 'offline' && (
           <Card className="max-w-lg mx-4">

@@ -1,10 +1,11 @@
-import type {
-  IApplyResult,
-  IGatewayConfig,
-  INetworkConfig,
-  ISshRequest,
-  ISystemStatus,
-  IWebAuthStatus
+import {
+  DEFAULT_GATEWAY_CONFIG,
+  type IApplyResult,
+  type IGatewayConfig,
+  type INetworkConfig,
+  type ISshRequest,
+  type ISystemStatus,
+  type IWebAuthStatus
 } from '../../shared/gateway'
 import {
   agentApplyGatewayConfig,
@@ -14,9 +15,26 @@ import {
   agentGetGatewayConfig,
   agentGetNetworkConfig,
   agentGetStatus,
-  agentResetNetworkDhcp
+  agentResetNetworkDhcp,
+  isDockerMode
 } from './agentClient'
 import { getWebAuthStatus, updateWebPassword } from './auth'
+
+function hasMihomoTproxyProfileChanged(prev: IGatewayConfig, next: IGatewayConfig): boolean {
+  return (
+    prev.topology !== next.topology ||
+    prev.cn_dns !== next.cn_dns ||
+    JSON.stringify(prev.direct_domains || []) !== JSON.stringify(next.direct_domains || []) ||
+    prev.fake_cidr !== next.fake_cidr ||
+    prev.udp_enable !== next.udp_enable ||
+    prev.openport !== next.openport ||
+    prev.openport_auth !== next.openport_auth ||
+    prev.dns_burn !== next.dns_burn ||
+    prev.ex_dns !== next.ex_dns ||
+    prev.dns_ip !== next.dns_ip ||
+    prev.dns_port !== next.dns_port
+  )
+}
 
 export async function gatewayGetStatus(): Promise<ISystemStatus> {
   return await agentGetStatus()
@@ -27,7 +45,10 @@ export async function gatewayGetConfig(): Promise<IGatewayConfig> {
 }
 
 export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promise<IApplyResult> {
-  const current = await agentGetGatewayConfig()
+  const current: IGatewayConfig = {
+    ...DEFAULT_GATEWAY_CONFIG,
+    ...(await agentGetGatewayConfig())
+  }
   const merged: IGatewayConfig = {
     ...current,
     ...patch,
@@ -37,7 +58,59 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
         ? patch.clash_web_password_hash
         : current.clash_web_password_hash
   }
-  return await agentApplyGatewayConfig(merged)
+
+  if (isDockerMode()) {
+    return await agentApplyGatewayConfig(merged)
+  }
+
+  const prevSb = current.sniffbox_enable !== false
+  const nextSb = merged.sniffbox_enable !== false
+  const { hasCoreProcess, restartCore, startCore, stopCore } = await import('../core/manager')
+
+  if (!prevSb && nextSb) {
+    // Direction A: Mihomo TPROXY -> Sniffbox
+    // Release :53 / :1080 / :1081 from Mihomo before sb-agent brings up sniffbox.
+    const wasRunning = hasCoreProcess()
+    if (wasRunning) {
+      await stopCore(true)
+    }
+    let res: IApplyResult
+    try {
+      res = await agentApplyGatewayConfig(merged)
+    } finally {
+      if (wasRunning) {
+        const readiness = await startCore()
+        if (Array.isArray(readiness) && readiness.length > 0) {
+          await Promise.all(readiness)
+        }
+      }
+    }
+    return res
+  }
+
+  if (prevSb && !nextSb) {
+    // Direction B: Sniffbox -> Mihomo TPROXY
+    // sb-agent synchronously stops sniffbox & updates nftables before Mihomo binds :53 & :1081.
+    const res = await agentApplyGatewayConfig(merged)
+    if (res.ok && hasCoreProcess()) {
+      await restartCore(true)
+    }
+    return res
+  }
+
+  const res = await agentApplyGatewayConfig(merged)
+  if (!res.ok || !hasCoreProcess()) {
+    return res
+  }
+
+  if (!nextSb) {
+    if (hasMihomoTproxyProfileChanged(current, merged)) {
+      await restartCore(true)
+    }
+  } else if (current.dns_burn !== merged.dns_burn || current.ex_dns !== merged.ex_dns) {
+    await restartCore(false)
+  }
+  return res
 }
 
 export async function sysnetGetConfig(): Promise<INetworkConfig> {

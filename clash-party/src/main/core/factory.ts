@@ -27,11 +27,15 @@ import { decryptAgeContent } from '../utils/age'
 import {
   DEFAULT_CONTROL_DNS,
   DEFAULT_CONTROL_SNIFF,
+  DEFAULT_MIHOMO_DNS_CONFIG,
+  DEFAULT_MIHOMO_SNIFFER_CONFIG,
   DEFAULT_MIHOMO_TUN_CONFIG
 } from '../../shared/appConfig'
+import { DEFAULT_GATEWAY_CONFIG, type IGatewayConfig } from '../../shared/gateway'
 import { atomicWriteFile } from '../utils/safeFile'
 import { compileLocalRuntime } from '../local/service'
 import { isLocalProfile } from '../../shared/local-config'
+import { agentGetGatewayConfig } from '../gateway/agentClient'
 import { applyGatewayDnsBurn } from '../gateway/dnsBurn'
 import { evaluateDnsOverrideGuard, type DnsOverrideGuardResult } from './dnsOverrideGuard'
 
@@ -136,6 +140,162 @@ function ensureSmartProxyServerTunExclude(profile: IMihomoConfig, enabled: boole
   }
 
   return added
+}
+
+const BASE_GATEWAY_FAKE_IP_FILTER = [
+  '*',
+  '+.lan',
+  '+.local',
+  '+.home.arpa',
+  'localhost.ptlogin2.qq.com',
+  'time.*.com',
+  'ntp.*.com',
+  '+.msftconnecttest.com',
+  '+.msftncsi.com'
+]
+
+const MANAGED_GATEWAY_LISTENER_NAMES = new Set([
+  'ppgw-loopback-socks',
+  'ppgw-mihomo-tproxy',
+  'ppgw-openport-mixed'
+])
+
+function parseOpenportAuthUsers(
+  rawAuth: string
+): Array<{ username: string; password: string }> | undefined {
+  const trimmed = rawAuth.trim()
+  const sep = trimmed.indexOf(':')
+  if (sep <= 0) return undefined
+  return [{ username: trimmed.slice(0, sep), password: trimmed.slice(sep + 1) }]
+}
+
+function normalizeMihomoDnsServer(raw: string, fallback: string): string {
+  const s = raw.trim()
+  if (!s) return fallback
+  if (s.includes('://')) return s
+  const v = isIP(s)
+  if (v === 4) return `${s}:53`
+  if (v === 6) return `[${s}]:53`
+  return s
+}
+
+function normalizeFakeIpDomainEntry(raw: string): string | null {
+  const t = raw.trim()
+  if (!t || t.startsWith('#')) return null
+  const stripped = t.replace(/^\+\.|^\./, '')
+  if (!stripped) return null
+  return `+.${stripped}`
+}
+
+function filterManagedGatewayListeners(
+  rawListeners: IMihomoConfig['listeners'],
+  reservedPorts: Set<number>
+): Record<string, unknown>[] {
+  if (!Array.isArray(rawListeners)) return []
+  return rawListeners.filter(
+    (item) =>
+      item &&
+      typeof item === 'object' &&
+      !MANAGED_GATEWAY_LISTENER_NAMES.has(String(item.name || '')) &&
+      !reservedPorts.has(Number(item.port))
+  )
+}
+
+function applyMihomoTproxyGatewayProfile(profile: IMihomoConfig, gwCfg: IGatewayConfig): void {
+  const userListeners = filterManagedGatewayListeners(profile.listeners, new Set([1080, 1081]))
+  const nextListeners: Record<string, unknown>[] = [
+    {
+      name: 'ppgw-mihomo-tproxy',
+      type: 'tproxy',
+      port: 1081,
+      listen: '127.0.0.1',
+      udp: Boolean(gwCfg.udp_enable)
+    }
+  ]
+
+  if (gwCfg.openport) {
+    const openportUsers = parseOpenportAuthUsers(gwCfg.openport_auth || '')
+    nextListeners.push({
+      name: 'ppgw-openport-mixed',
+      type: 'mixed',
+      port: 1080,
+      listen: '0.0.0.0',
+      udp: true,
+      ...(openportUsers ? { users: openportUsers } : {})
+    })
+  }
+  profile.listeners = [...nextListeners, ...userListeners]
+
+  const baseDns: IMihomoDNSConfig = {
+    ...DEFAULT_MIHOMO_DNS_CONFIG,
+    ...(profile.dns || {})
+  }
+  delete baseDns['fake-ip-filter-mode']
+
+  const trustedPort = Number(gwCfg.dns_port) || 53
+  const rawTrusted = gwCfg.dns_ip?.trim() || '223.5.5.5'
+  const trustedIpVer = isIP(rawTrusted)
+  const trustedDns =
+    trustedIpVer === 4
+      ? `${rawTrusted}:${trustedPort}`
+      : trustedIpVer === 6
+        ? `[${rawTrusted}]:${trustedPort}`
+        : normalizeMihomoDnsServer(rawTrusted, '223.5.5.5:53')
+
+  const defaultNameserver =
+    Array.isArray(baseDns['default-nameserver']) && baseDns['default-nameserver'].length > 0
+      ? [...baseDns['default-nameserver']]
+      : [trustedDns]
+  const nameserver =
+    Array.isArray(baseDns.nameserver) && baseDns.nameserver.length > 0
+      ? [...baseDns.nameserver]
+      : [...(DEFAULT_MIHOMO_DNS_CONFIG.nameserver || [trustedDns])]
+
+  const topology = gwCfg.topology?.trim() === 'standalone' ? 'standalone' : 'static_route'
+  const fakeCidr = gwCfg.fake_cidr?.trim() || '7.0.0.0/8'
+
+  let fakeIpFilter = [...BASE_GATEWAY_FAKE_IP_FILTER]
+  let nameserverPolicy = baseDns['nameserver-policy']
+    ? { ...baseDns['nameserver-policy'] }
+    : undefined
+
+  if (topology === 'standalone') {
+    const cnDns = normalizeMihomoDnsServer(gwCfg.cn_dns || '', '223.5.5.5:53')
+    const customDomains = Array.isArray(gwCfg.direct_domains)
+      ? gwCfg.direct_domains
+          .map((d) => normalizeFakeIpDomainEntry(String(d)))
+          .filter((d): d is string => Boolean(d))
+      : []
+    fakeIpFilter = Array.from(
+      new Set([...BASE_GATEWAY_FAKE_IP_FILTER, 'geosite:cn', ...customDomains])
+    )
+    nameserverPolicy = {
+      ...(nameserverPolicy || {}),
+      'geosite:cn': cnDns
+    }
+    for (const dom of customDomains) {
+      nameserverPolicy[dom] = cnDns
+    }
+  }
+
+  profile.dns = {
+    ...baseDns,
+    enable: true,
+    listen: '0.0.0.0:53',
+    ipv6: false,
+    'enhanced-mode': 'fake-ip',
+    'fake-ip-range': fakeCidr,
+    'fake-ip-filter': fakeIpFilter,
+    'default-nameserver': defaultNameserver,
+    nameserver,
+    ...(nameserverPolicy ? { 'nameserver-policy': nameserverPolicy } : {})
+  }
+
+  profile.sniffer = {
+    ...DEFAULT_MIHOMO_SNIFFER_CONFIG,
+    ...(profile.sniffer || {}),
+    enable: true
+  }
 }
 
 export async function generateProfile(
@@ -252,10 +412,8 @@ export async function generateProfile(
 
   if (!isDockerMode) {
     // PPGW x Clash Party Gateway Sandbox Enforcement:
-    // 1. Inject a dedicated loopback listener (127.0.0.1:1080) for sniffbox outbound traffic,
-    //    preserving Clash Party's own mixed-port (7890) / socks-port (7891) / http-port (7892),
-    //    allow-lan, lan-allowed-ips, and authentication settings for LAN clients!
-    // 2. Lock routing-mark=255, tun.enable=false, redir/tproxy=0, and prevent :53 DNS hijack conflicts.
+    // Lock routing-mark=255, tun.enable=false, redir/tproxy=0, and reserve gateway ports
+    // so Clash Party mixed/socks/http listeners stay on 7890/7891/7892.
     const reservedGatewayPorts = new Set([53, 80, 1079, 1080, 1081, 1082, 17880])
     if (profile['mixed-port'] && reservedGatewayPorts.has(Number(profile['mixed-port']))) {
       profile['mixed-port'] = 7890
@@ -268,33 +426,40 @@ export async function generateProfile(
     }
     profile['routing-mark'] = 255
 
-    const userListeners = Array.isArray(profile.listeners)
-      ? profile.listeners.filter(
-        (item) =>
-          item &&
-          typeof item === 'object' &&
-          item.name !== 'ppgw-loopback-socks' &&
-          Number(item.port) !== 1080
-      )
-      : []
-    profile.listeners = [
-      {
-        name: 'ppgw-loopback-socks',
-        type: 'socks',
-        port: 1080,
-        listen: '127.0.0.1',
-        udp: true
-      },
-      ...userListeners
-    ]
+    let gwCfg = DEFAULT_GATEWAY_CONFIG
+    try {
+      gwCfg = { ...DEFAULT_GATEWAY_CONFIG, ...(await agentGetGatewayConfig()) }
+    } catch {
+      // Fall back to default gateway config if agent state is unavailable
+    }
 
-    if (profile.dns?.listen) {
-      const listenVal = String(profile.dns.listen).trim()
-      if (listenVal.endsWith(':53') || listenVal === '53') {
-        delete profile.dns.listen
+    if (gwCfg.sniffbox_enable === false) {
+      // Native Mihomo TPROXY takeover mode:
+      // Expose 127.0.0.1:1081 tproxy (+ optional 0.0.0.0:1080 mixed), take over 0.0.0.0:53 DNS
+      // aligned with topology/fake_cidr, and keep LAN source IPs intact for SRC-IP-CIDR rules.
+      applyMihomoTproxyGatewayProfile(profile, gwCfg)
+    } else {
+      // Sniffbox sandbox mode: inject loopback 127.0.0.1:1080 socks listener and keep :53 free.
+      const userListeners = filterManagedGatewayListeners(profile.listeners, new Set([1080]))
+      profile.listeners = [
+        {
+          name: 'ppgw-loopback-socks',
+          type: 'socks',
+          port: 1080,
+          listen: '127.0.0.1',
+          udp: true
+        },
+        ...userListeners
+      ]
+
+      if (profile.dns?.listen) {
+        const listenVal = String(profile.dns.listen).trim()
+        if (listenVal.endsWith(':53') || listenVal === '53') {
+          delete profile.dns.listen
+        }
       }
     }
-    await applyGatewayDnsBurn(profile)
+    await applyGatewayDnsBurn(profile, gwCfg)
   } else if (process.env.PPGW_ALLOW_DNS_53 !== '1' && profile.dns?.listen) {
     const listenVal = String(profile.dns.listen).trim()
     if (listenVal.endsWith(':53') || listenVal === '53') {

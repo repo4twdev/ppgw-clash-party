@@ -2,6 +2,7 @@
 Description=PPGW Transparent DNS, Sniffer & TPROXY Data Plane (sniffbox)
 After=network.target ppgw-agent.service
 Requires=ppgw-agent.service
+ConditionPathExists=!/etc/ppgw/sniffbox_disabled
 
 [Service]
 Type=simple

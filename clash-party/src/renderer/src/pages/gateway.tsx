@@ -46,7 +46,8 @@ const GatewayPage: React.FC = () => {
   const loadData = useCallback(async () => {
     setLoading(true)
     try {
-      const [cfg, st] = await Promise.all([gatewayGetConfig(), gatewayGetStatus()])
+      const [rawCfg, st] = await Promise.all([gatewayGetConfig(), gatewayGetStatus()])
+      const cfg = { ...DEFAULT_GATEWAY_CONFIG, ...rawCfg }
       setSavedConfig(cfg)
       setForm(cfg)
       setDirectDomainsText((cfg.direct_domains || []).join('\n'))
@@ -68,8 +69,17 @@ const GatewayPage: React.FC = () => {
     return () => window.clearInterval(timer)
   }, [loadData])
 
+  const sbDisabled = form.sniffbox_enable === false
+  const engineChanged = form.sniffbox_enable !== savedConfig.sniffbox_enable
+  const sbOnlyBadge = sbDisabled ? (
+    <Chip size="sm" variant="flat" color="default" className="ml-2">
+      需启用 Sniffbox
+    </Chip>
+  ) : undefined
+
   const requiresColdRestart = useMemo(() => {
     return (
+      form.sniffbox_enable !== savedConfig.sniffbox_enable ||
       form.fake_cidr.trim() !== savedConfig.fake_cidr.trim() ||
       form.udp_enable !== savedConfig.udp_enable ||
       form.udp_max_sessions !== savedConfig.udp_max_sessions ||
@@ -103,9 +113,11 @@ const GatewayPage: React.FC = () => {
       setSavedConfig(payload)
       setForm(payload)
       toast.success(
-        res.reload_type === 'cold_restart'
-          ? '网关配置已保存并完成 sniffbox 冷重启生效'
-          : '网关配置已保存并通过 SIGHUP 无感热重载生效'
+        res.reload_type === 'mihomo_tproxy'
+          ? '网关配置已保存，已切换并重载 Mihomo 原生 TPROXY (:53 / :1081)'
+          : res.reload_type === 'cold_restart'
+            ? '网关配置已保存并完成 sniffbox 冷重启生效'
+            : '网关配置已保存并通过 SIGHUP 无感热重载生效'
       )
       const st = await gatewayGetStatus()
       setStatus(st)
@@ -125,10 +137,16 @@ const GatewayPage: React.FC = () => {
             <Chip
               size="sm"
               variant="flat"
-              color={requiresColdRestart ? 'warning' : 'success'}
+              color={engineChanged || sbDisabled || requiresColdRestart ? 'warning' : 'success'}
               startContent={<IoFlashOutline className="text-sm" />}
             >
-              {requiresColdRestart ? '需冷重启 Sniffbox' : 'SIGHUP 无感热重载'}
+              {engineChanged
+                ? '需切换透明数据面引擎'
+                : sbDisabled
+                  ? '需重载 Mihomo TPROXY 内核'
+                  : requiresColdRestart
+                    ? '需冷重启 Sniffbox'
+                    : 'SIGHUP 无感热重载'}
             </Chip>
           )}
           <Button
@@ -182,40 +200,93 @@ const GatewayPage: React.FC = () => {
         </Card>
       )}
 
-      {/* Top Engine Status Banner */}
+      {/* Top Engine Status Banner & Dynamic Sniffbox Toggle */}
       <Card className="m-2 border border-default-200/60">
-        <CardBody className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0">
-              <IoShieldCheckmarkOutline className="text-2xl" />
+        <CardBody className="flex flex-col gap-3 py-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0">
+                <IoShieldCheckmarkOutline className="text-2xl" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-base">数据面透明劫持状态</span>
+                  <Chip
+                    size="sm"
+                    color={
+                      savedConfig.sniffbox_enable === false
+                        ? 'default'
+                        : status?.services.sniffbox_running
+                          ? 'success'
+                          : 'warning'
+                    }
+                    variant="flat"
+                  >
+                    Sniffbox:{' '}
+                    {savedConfig.sniffbox_enable === false
+                      ? '已停用'
+                      : status?.services.sniffbox_running
+                        ? '运行中 (:53 / TPROXY)'
+                        : '待命'}
+                  </Chip>
+                  <Chip
+                    size="sm"
+                    color={status?.services.mihomo_running ? 'success' : 'default'}
+                    variant="flat"
+                  >
+                    {savedConfig.sniffbox_enable === false
+                      ? `Mihomo TPROXY: ${status?.services.mihomo_running ? '运行中 (:53 / :1081)' : '初始化中'}`
+                      : `Mihomo 沙盒: ${status?.services.mihomo_running ? '已连接 (:1080)' : '初始化中'}`}
+                  </Chip>
+                </div>
+                <p className="text-xs text-foreground-500 mt-0.5">
+                  {savedConfig.sniffbox_enable === false ? (
+                    <>
+                      当前由 Mihomo 原生接管 <code>:53</code> DNS 与 <code>127.0.0.1:1081</code>{' '}
+                      TPROXY，完整保留局域网客户端真实源 IP（支持 <code>SRC-IP-CIDR</code> 规则分流）
+                    </>
+                  ) : (
+                    <>
+                      出口固定锁定本地 Mihomo <code>127.0.0.1:1080</code> (routing-mark 255)，共享控制套接字{' '}
+                      <code>/tmp/ppgw-mihomo.sock</code>
+                    </>
+                  )}
+                </p>
+              </div>
             </div>
+            <div className="flex items-center gap-2 text-xs text-foreground-500 shrink-0">
+              <IoCheckmarkCircleOutline className="text-success text-base" />
+              <span>FakeIP 网段: {savedConfig.fake_cidr}</span>
+            </div>
+          </div>
+
+          <Divider />
+
+          <div className="flex items-center justify-between gap-4">
             <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-bold text-base">数据面透明劫持状态</span>
+              <div className="text-sm font-semibold flex items-center gap-2">
+                <span>启用 Sniffbox 高性能透明数据面</span>
                 <Chip
                   size="sm"
-                  color={status?.services.sniffbox_running ? 'success' : 'warning'}
                   variant="flat"
+                  color={form.sniffbox_enable !== false ? 'primary' : 'secondary'}
                 >
-                  Sniffbox: {status?.services.sniffbox_running ? '运行中 (:53 / TPROXY)' : '待命'}
-                </Chip>
-                <Chip
-                  size="sm"
-                  color={status?.services.mihomo_running ? 'success' : 'default'}
-                  variant="flat"
-                >
-                  Mihomo 沙盒: {status?.services.mihomo_running ? '已连接 (:1080)' : '初始化中'}
+                  {form.sniffbox_enable !== false
+                    ? 'Sniffbox × Mihomo 串联模式'
+                    : 'Mihomo 原生 TPROXY 模式 (支持 SRC-IP-CIDR)'}
                 </Chip>
               </div>
               <p className="text-xs text-foreground-500 mt-0.5">
-                出口固定锁定本地 Mihomo 127.0.0.1:1080 (routing-mark 255)，共享控制套接字{' '}
-                <code>/tmp/ppgw-mihomo.sock</code>
+                {form.sniffbox_enable !== false
+                  ? '开启时由 Rust Sniffbox 接管 :53 DNS、TPROXY、BT/未知协议阻断、域名流量审计与 Cloudflared 隧道（Mihomo 侧连接源 IP 统一显示为 127.0.0.1）。'
+                  : '关闭后停止 Sniffbox，由 Mihomo 直接接管 :53 DNS 与 :1081 TPROXY，局域网设备真实源 IP 原生透传至内核（可在 Clash 规则中使用 SRC-IP-CIDR 按设备 IP 选节点）。'}
               </p>
             </div>
-          </div>
-          <div className="flex items-center gap-2 text-xs text-foreground-500">
-            <IoCheckmarkCircleOutline className="text-success text-base" />
-            <span>FakeIP 网段: {savedConfig.fake_cidr}</span>
+            <Switch
+              size="sm"
+              isSelected={form.sniffbox_enable !== false}
+              onValueChange={(v) => setForm({ ...form, sniffbox_enable: v })}
+            />
           </div>
         </CardBody>
       </Card>
@@ -263,7 +334,7 @@ const GatewayPage: React.FC = () => {
               </div>
               <p className="text-xs text-foreground-500 leading-relaxed">
                 适用于不支持静态路由的家用光猫/路由器：局域网设备直接将默认网关和 DNS
-                指向本机。Sniffbox 前置识别国内域名返回真实国内 IP，国外域名分配 FakeIP。
+                指向本机。网关前置识别国内域名返回真实国内 IP，国外域名分配 FakeIP。
               </p>
             </button>
           </div>
@@ -334,11 +405,16 @@ const GatewayPage: React.FC = () => {
           />
         </SettingItem>
 
-        <SettingItem title="最大并发 UDP 会话数 (udp_max_sessions)" divider>
+        <SettingItem
+          title="最大并发 UDP 会话数 (udp_max_sessions)"
+          actions={sbOnlyBadge}
+          divider
+        >
           <Input
             size="sm"
             type="number"
             className="w-36"
+            isDisabled={sbDisabled}
             value={String(form.udp_max_sessions)}
             onValueChange={(v) =>
               setForm({ ...form, udp_max_sessions: Math.max(256, Number(v) || 4096) })
@@ -346,9 +422,14 @@ const GatewayPage: React.FC = () => {
           />
         </SettingItem>
 
-        <SettingItem title="嗅探阻断 BitTorrent / P2P 协议流量 (防机场节点封禁)" divider>
+        <SettingItem
+          title="嗅探阻断 BitTorrent / P2P 协议流量 (防机场节点封禁)"
+          actions={sbOnlyBadge}
+          divider
+        >
           <Switch
             size="sm"
+            isDisabled={sbDisabled}
             isSelected={form.block_bittorrent}
             onValueChange={(v) => setForm({ ...form, block_bittorrent: v })}
           />
@@ -362,9 +443,10 @@ const GatewayPage: React.FC = () => {
           />
         </SettingItem>
 
-        <SettingItem title="阻断未知非标七层协议流量 (block_unknown)">
+        <SettingItem title="阻断未知非标七层协议流量 (block_unknown)" actions={sbOnlyBadge}>
           <Switch
             size="sm"
+            isDisabled={sbDisabled}
             isSelected={form.block_unknown}
             onValueChange={(v) => setForm({ ...form, block_unknown: v })}
           />
@@ -391,7 +473,7 @@ const GatewayPage: React.FC = () => {
           />
         </SettingItem>
 
-        <SettingItem title="Sniffbox 基础可信上游 DNS (dns_ip : dns_port)">
+        <SettingItem title="基础可信上游 DNS (dns_ip : dns_port)">
           <div className="flex items-center gap-2">
             <Input
               size="sm"
@@ -444,19 +526,25 @@ const GatewayPage: React.FC = () => {
 
       {/* Traffic Analytics & Cloudflared */}
       <SettingCard title="五、流量审计统计 (net_rec) 与 Cloudflare Zero Trust 隧道">
-        <SettingItem title="启用域名与客户端流量明细记录 (供流量审计面板展示)" divider>
+        <SettingItem
+          title="启用域名与客户端流量明细记录 (供流量审计面板展示)"
+          actions={sbOnlyBadge}
+          divider
+        >
           <Switch
             size="sm"
+            isDisabled={sbDisabled}
             isSelected={form.net_rec}
             onValueChange={(v) => setForm({ ...form, net_rec: v })}
           />
         </SettingItem>
 
-        <SettingItem title="最大保留会话审计条数 (max_rec)" divider>
+        <SettingItem title="最大保留会话审计条数 (max_rec)" actions={sbOnlyBadge} divider>
           <Input
             size="sm"
             type="number"
             className="w-36"
+            isDisabled={sbDisabled}
             value={String(form.max_rec)}
             onValueChange={(v) => setForm({ ...form, max_rec: Math.max(100, Number(v) || 5000) })}
           />
@@ -469,6 +557,7 @@ const GatewayPage: React.FC = () => {
               Cloudflared Tunnel Token (留空不启动远程内网穿透)
             </span>
           }
+          actions={sbOnlyBadge}
           divider
         >
           <Input
@@ -476,15 +565,17 @@ const GatewayPage: React.FC = () => {
             type="password"
             className="w-80"
             placeholder="eyJhIjoi..."
+            isDisabled={sbDisabled}
             value={form.cloudflared_token}
             onValueChange={(v) => setForm({ ...form, cloudflared_token: v })}
           />
         </SettingItem>
 
-        <SettingItem title="Cloudflared 隧道出站容灾策略 (cf_proxy)" divider>
+        <SettingItem title="Cloudflared 隧道出站容灾策略 (cf_proxy)" actions={sbOnlyBadge} divider>
           <Select
             size="sm"
             className="w-64"
+            isDisabled={sbDisabled}
             selectedKeys={[form.cf_proxy]}
             onSelectionChange={(keys) => {
               const val = Array.from(keys)[0] as CfProxyMode | undefined
@@ -497,10 +588,11 @@ const GatewayPage: React.FC = () => {
           </Select>
         </SettingItem>
 
-        <SettingItem title="Cloudflared 传输层协议 (cf_protocol)">
+        <SettingItem title="Cloudflared 传输层协议 (cf_protocol)" actions={sbOnlyBadge}>
           <Select
             size="sm"
             className="w-48"
+            isDisabled={sbDisabled}
             selectedKeys={[form.cf_protocol]}
             onSelectionChange={(keys) => {
               const val = Array.from(keys)[0] as CfProtocolMode | undefined

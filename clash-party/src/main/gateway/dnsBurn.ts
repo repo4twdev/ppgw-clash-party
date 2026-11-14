@@ -1,5 +1,6 @@
 import { Resolver } from 'dns/promises'
 import { isIP } from 'net'
+import type { IGatewayConfig } from '../../shared/gateway'
 import { createLogger } from '../utils/logger'
 import { agentGetGatewayConfig } from './agentClient'
 
@@ -79,14 +80,19 @@ async function resolveWithTimeout(
  * when `dns_burn` is enabled in GatewayConfig, filtering out FakeIP / bogon answers
  * and injecting clean IPv4 mappings into `profile.hosts`.
  */
-export async function applyGatewayDnsBurn(profile: IMihomoConfig): Promise<void> {
+export async function applyGatewayDnsBurn(
+  profile: IMihomoConfig,
+  gwCfgArg?: IGatewayConfig
+): Promise<void> {
   if (!Array.isArray(profile.proxies) || profile.proxies.length === 0) return
 
-  let gwCfg
-  try {
-    gwCfg = await agentGetGatewayConfig()
-  } catch {
-    return
+  let gwCfg = gwCfgArg
+  if (!gwCfg) {
+    try {
+      gwCfg = await agentGetGatewayConfig()
+    } catch {
+      return
+    }
   }
 
   if (!gwCfg.dns_burn) return

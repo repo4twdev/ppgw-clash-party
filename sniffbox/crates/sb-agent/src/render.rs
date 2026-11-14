@@ -35,8 +35,9 @@ pub fn render_ppgw_ini(gw: &GatewayConfig, ipv6_enabled: bool) -> String {
         }
     };
 
-    let pairs: [(&str, String); 22] = [
+    let pairs: [(&str, String); 23] = [
         ("mode", "mihomo".into()),
+        ("sniffbox_enable", yn(gw.sniffbox_enable).into()),
         ("topology", escape_ini_val(gw.topology.trim())),
         ("cn_dns", escape_ini_val(&cn_dns)),
         ("fake_cidr", escape_ini_val(gw.fake_cidr.trim())),
@@ -146,7 +147,9 @@ pub fn render_nftables(gw: &GatewayConfig, cn_ipv4_file: Option<&Path>) -> Strin
     // Chain ppgw_tproxy
     s.push_str("\tchain ppgw_tproxy {\n");
     s.push_str("\t\ttype filter hook prerouting priority mangle; policy accept;\n");
-    s.push_str("\t\tiif \"lo\" meta mark 2 meta l4proto { tcp, udp } tproxy to 127.0.0.1:1082 accept\n");
+    if gw.sniffbox_enable {
+        s.push_str("\t\tiif \"lo\" meta mark 2 meta l4proto { tcp, udp } tproxy to 127.0.0.1:1082 accept\n");
+    }
     s.push_str("\t\tiif \"lo\" meta mark 1 meta l4proto { tcp, udp } tproxy to 127.0.0.1:1081 accept\n");
     s.push_str("\t\tip protocol != { tcp, udp } return\n");
     s.push_str("\t\tiif \"lo\" return\n");
@@ -188,7 +191,9 @@ pub fn render_nftables(gw: &GatewayConfig, cn_ipv4_file: Option<&Path>) -> Strin
     s.push_str("\t\tmeta skuid 7845 return\n");
     s.push_str("\t\tmeta mark 0xff return\n");
     s.push_str("\t\tip daddr @localnetwork return\n");
-    s.push_str("\t\tmeta skuid 7844 meta l4proto { tcp, udp } meta mark set 2 accept\n");
+    if gw.sniffbox_enable {
+        s.push_str("\t\tmeta skuid 7844 meta l4proto { tcp, udp } meta mark set 2 accept\n");
+    }
     s.push_str("\t}\n\n");
 
     // Chain ppgw_input (protect loopback services & enforce openport :1080 policy)
@@ -397,6 +402,30 @@ mod tests {
         assert!(open.contains("elements = { 192.168.1.0/24, 10.0.0.8/32 }"));
         assert!(open.contains("chain ppgw_nat {"));
         assert!(open.contains("masquerade"));
+    }
+
+    #[test]
+    fn nftables_mihomo_tproxy_mode_omits_cf_and_keeps_1081_and_acl() {
+        let mut gw = GatewayConfig::default();
+        gw.sniffbox_enable = false;
+        gw.topology = "standalone".into();
+        gw.openport = true;
+        gw.udp_enable = true;
+        gw.block_quic = true;
+        gw.proxy_cidr = "192.168.50.0/24".into();
+
+        let rendered = render_nftables(&gw, None);
+        assert!(!rendered.contains("127.0.0.1:1082"));
+        assert!(!rendered.contains("meta skuid 7844"));
+        assert!(rendered.contains("tproxy to 127.0.0.1:1081"));
+        assert!(rendered.contains("udp dport 443 reject"));
+        assert!(rendered.contains("meta skgid 7890 return"));
+        assert!(rendered.contains("meta mark 0xff return"));
+        assert!(rendered.contains("elements = { 192.168.50.0/24 }"));
+        assert!(rendered.contains("chain ppgw_nat {"));
+
+        let ini = render_ppgw_ini(&gw, false);
+        assert!(ini.contains("sniffbox_enable=\"no\""));
     }
 
     #[test]

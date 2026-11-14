@@ -27,6 +27,14 @@ for dev_path in /sys/class/net/*; do
 done
 networkctl reload >/dev/null 2>&1 || true
 
+# Sync /etc/ppgw/sniffbox_disabled marker from gateway.json before ppgw-sniffbox.service evaluates ConditionPathExists
+if [[ -f /etc/ppgw/gateway.json ]] && grep -Eq '"sniffbox_enable"[[:space:]]*:[[:space:]]*false' /etc/ppgw/gateway.json; then
+  printf '1\n' > /etc/ppgw/sniffbox_disabled
+  chmod 0644 /etc/ppgw/sniffbox_disabled 2>/dev/null || true
+else
+  rm -f /etc/ppgw/sniffbox_disabled
+fi
+
 # Load persisted nftables table ip ppgw if already generated
 if [[ -f /etc/ppgw/nftables.conf ]]; then
   nft -f /etc/ppgw/nftables.conf || true
