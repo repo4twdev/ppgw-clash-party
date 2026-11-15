@@ -28,7 +28,7 @@ import {
   updateWebPassword,
   verifyPassword
 } from '../gateway/auth'
-import { subscribeWebEvents } from './eventBus'
+import { getCachedWebEvents, subscribeWebEvents } from './eventBus'
 import {
   handlePtyConnection,
   ptyClose,
@@ -123,9 +123,7 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
   const moduleDir =
     typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url))
   const rendererDir =
-    options.rendererDir ||
-    process.env.PPGW_RENDERER_DIST ||
-    path.join(moduleDir, '../renderer')
+    options.rendererDir || process.env.PPGW_RENDERER_DIST || path.join(moduleDir, '../renderer')
 
   const app = express()
   app.disable('x-powered-by')
@@ -306,6 +304,12 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
         ws.send(JSON.stringify({ type: 'event', channel, args }))
       }
     })
+
+    for (const [channel, args] of getCachedWebEvents()) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: 'event', channel, args }))
+      }
+    }
 
     ws.on('message', async (raw) => {
       let parsed: { id?: string | number; type?: string; channel?: string; args?: unknown[] }

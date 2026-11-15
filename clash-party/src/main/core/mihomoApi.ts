@@ -5,6 +5,12 @@ import { app } from 'electron'
 import { getAppConfig, getControledMihomoConfig, manageSmartOverride } from '../config'
 import { isLocalProfile } from '../../shared/local-config'
 import { mainWindow } from '../window'
+import {
+  broadcastWebEvent,
+  clearCachedWebEvent,
+  hasWebEventSubscribers,
+  setCachedWebEvent
+} from '../webserver/eventBus'
 import { tray } from '../resolve/tray'
 import { calcTraffic } from '../utils/calc'
 import { floatingWindow } from '../resolve/floatingWindow'
@@ -22,6 +28,24 @@ let currentIpcPath: string = ''
 
 const MAX_RETRY = 10
 const RECONNECT_INTERVAL_MS = 1000
+const MAX_RECONNECT_INTERVAL_MS = 5000
+
+function sendMihomoRendererEvent(
+  channel: string,
+  payload: unknown,
+  options?: { requireVisibleWindow?: boolean }
+): void {
+  const hasActiveWindow = Boolean(mainWindow && !mainWindow.isDestroyed())
+  const shouldSendToWindow =
+    hasActiveWindow &&
+    (!options?.requireVisibleWindow || __LEGACY_BUILD__ || Boolean(mainWindow?.isVisible()))
+
+  if (shouldSendToWindow) {
+    mainWindow?.webContents.send(channel, payload)
+  } else if (hasWebEventSubscribers()) {
+    broadcastWebEvent(channel, payload)
+  }
+}
 
 interface MihomoStreamState {
   ws: WebSocket | null
@@ -122,16 +146,21 @@ function scheduleStreamReconnect(
   generation: number,
   connect: () => Promise<void>
 ): void {
-  if (!isCurrentStream(stream, generation) || stream.retry <= 0) return
+  if (!isCurrentStream(stream, generation)) return
+  if (stream.retry <= 0 && !hasCoreProcess()) return
 
-  stream.retry--
+  const useExtendedBackoff = stream.retry <= 0
+  if (stream.retry > 0) {
+    stream.retry--
+  }
+  const delayMs = useExtendedBackoff ? MAX_RECONNECT_INTERVAL_MS : RECONNECT_INTERVAL_MS
   clearStreamReconnect(stream)
   stream.reconnectTimer = setTimeout(() => {
     stream.reconnectTimer = null
     if (isCurrentStream(stream, generation)) {
       void connect()
     }
-  }, RECONNECT_INTERVAL_MS)
+  }, delayMs)
 }
 
 function closeErroredStreamSocket(
@@ -506,13 +535,23 @@ export const startMihomoTraffic = async (): Promise<void> => {
 
 export const stopMihomoTraffic = (): void => {
   stopStream(trafficStream)
+  clearCachedWebEvent('mihomoTraffic')
 }
 
 const mihomoTraffic = async (): Promise<void> => {
   const generation = beginStreamConnection(trafficStream)
   if (generation === null) return
 
-  const { ws, ipcPath, wsUrl } = createMihomoWebSocket('/traffic')
+  let ws: WebSocket
+  let ipcPath: string
+  let wsUrl: string
+  try {
+    ;({ ws, ipcPath, wsUrl } = createMihomoWebSocket('/traffic'))
+  } catch (error) {
+    mihomoApiLogger.error('Failed to create traffic WebSocket', error)
+    scheduleStreamReconnect(trafficStream, generation, mihomoTraffic)
+    return
+  }
 
   mihomoApiLogger.info(`Creating traffic WebSocket with URL: ${wsUrl}, IPC path: ${ipcPath}`)
   trafficStream.ws = ws
@@ -526,7 +565,8 @@ const mihomoTraffic = async (): Promise<void> => {
       // JSON.parse 必须放在 try 内：内核发来非 JSON 帧时，旧实现会在 async 回调里
       // 抛出并变成未捕获的 Promise rejection（其余三条流都已在 try 内解析）。
       const json = JSON.parse(data) as IMihomoTrafficInfo
-      mainWindow?.webContents.send('mihomoTraffic', json)
+      setCachedWebEvent('mihomoTraffic', json)
+      sendMihomoRendererEvent('mihomoTraffic', json)
       if (process.platform !== 'linux') {
         tray?.setToolTip(
           '↑' +
@@ -560,13 +600,20 @@ export const startMihomoMemory = async (): Promise<void> => {
 
 export const stopMihomoMemory = (): void => {
   stopStream(memoryStream)
+  clearCachedWebEvent('mihomoMemory')
 }
 
 const mihomoMemory = async (): Promise<void> => {
   const generation = beginStreamConnection(memoryStream)
   if (generation === null) return
 
-  const { ws } = createMihomoWebSocket('/memory')
+  let ws: WebSocket
+  try {
+    ;({ ws } = createMihomoWebSocket('/memory'))
+  } catch {
+    scheduleStreamReconnect(memoryStream, generation, mihomoMemory)
+    return
+  }
   memoryStream.ws = ws
 
   ws.onmessage = (e): void => {
@@ -575,7 +622,9 @@ const mihomoMemory = async (): Promise<void> => {
     const data = e.data as string
     memoryStream.retry = MAX_RETRY
     try {
-      mainWindow?.webContents.send('mihomoMemory', JSON.parse(data) as IMihomoMemoryInfo)
+      const info = JSON.parse(data) as IMihomoMemoryInfo
+      setCachedWebEvent('mihomoMemory', info)
+      sendMihomoRendererEvent('mihomoMemory', info)
     } catch {
       // ignore
     }
@@ -605,9 +654,15 @@ const mihomoLogs = async (): Promise<void> => {
   const generation = beginStreamConnection(logsStream)
   if (generation === null) return
 
-  const { 'log-level': logLevel = 'info' } = await getControledMihomoConfig()
-
-  const { ws } = createMihomoWebSocket(`/logs?level=${logLevel}`)
+  let ws: WebSocket
+  try {
+    const { 'log-level': logLevel = 'info' } = await getControledMihomoConfig()
+    if (!isCurrentStream(logsStream, generation)) return
+    ;({ ws } = createMihomoWebSocket(`/logs?level=${logLevel}`))
+  } catch {
+    scheduleStreamReconnect(logsStream, generation, mihomoLogs)
+    return
+  }
   logsStream.ws = ws
 
   ws.onmessage = (e): void => {
@@ -616,7 +671,7 @@ const mihomoLogs = async (): Promise<void> => {
     const data = e.data as string
     logsStream.retry = MAX_RETRY
     try {
-      mainWindow?.webContents.send('mihomoLogs', JSON.parse(data) as IMihomoLogInfo)
+      sendMihomoRendererEvent('mihomoLogs', JSON.parse(data) as IMihomoLogInfo)
     } catch {
       // ignore
     }
@@ -640,13 +695,20 @@ export const startMihomoConnections = async (): Promise<void> => {
 
 export const stopMihomoConnections = (): void => {
   stopStream(connectionsStream)
+  clearCachedWebEvent('mihomoConnections')
 }
 
 const mihomoConnections = async (): Promise<void> => {
   const generation = beginStreamConnection(connectionsStream)
   if (generation === null) return
 
-  const { ws } = createMihomoWebSocket('/connections')
+  let ws: WebSocket
+  try {
+    ;({ ws } = createMihomoWebSocket('/connections'))
+  } catch {
+    scheduleStreamReconnect(connectionsStream, generation, mihomoConnections)
+    return
+  }
   connectionsStream.ws = ws
 
   ws.onmessage = (e): void => {
@@ -657,9 +719,8 @@ const mihomoConnections = async (): Promise<void> => {
     try {
       const info = JSON.parse(data) as IMihomoConnectionsInfo
       recordTrafficUsage(info)
-      if (__LEGACY_BUILD__ || mainWindow?.isVisible()) {
-        mainWindow?.webContents.send('mihomoConnections', info)
-      }
+      setCachedWebEvent('mihomoConnections', info)
+      sendMihomoRendererEvent('mihomoConnections', info, { requireVisibleWindow: true })
     } catch {
       // ignore
     }

@@ -337,12 +337,12 @@ export async function generateProfile(
   const dnsGuard = local
     ? { controlDns: false, autoDisabled: false, fingerprint: null, request: null }
     : evaluateDnsOverrideGuard(
-      profileId ?? 'default',
-      baseProfile,
-      controlDnsSetting,
-      options.updateRuntimeConfig !== false,
-      !disableDnsOverrideGuard
-    )
+        profileId ?? 'default',
+        baseProfile,
+        controlDnsSetting,
+        options.updateRuntimeConfig !== false,
+        !disableDnsOverrideGuard
+      )
   const { controlDns } = dnsGuard
   const profileWithNormalOverride = await applyOverrides(
     baseProfile,
@@ -409,6 +409,16 @@ export async function generateProfile(
   skipAuth.add('127.0.0.1/32')
   skipAuth.add('::1/128')
   profile['skip-auth-prefixes'] = Array.from(skipAuth)
+
+  if (isDockerMode) {
+    profile['allow-lan'] = true
+    if (profile['bind-address'] === '127.0.0.1' || profile['bind-address'] === 'localhost') {
+      profile['bind-address'] = '*'
+    }
+    if (!profile['mixed-port'] && !profile['socks-port'] && !profile.port) {
+      profile['mixed-port'] = 7890
+    }
+  }
 
   if (!isDockerMode) {
     // PPGW x Clash Party Gateway Sandbox Enforcement:
@@ -479,7 +489,7 @@ export async function generateProfile(
   }
   await atomicWriteFile(
     options.outputPath ??
-    (diffWorkDir ? mihomoWorkConfigPath(profileId) : mihomoWorkConfigPath('work')),
+      (diffWorkDir ? mihomoWorkConfigPath(profileId) : mihomoWorkConfigPath('work')),
     coreConfigStr
   )
   if (options.updateRuntimeConfig !== false) {

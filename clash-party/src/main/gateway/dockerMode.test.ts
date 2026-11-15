@@ -191,11 +191,8 @@ describe('Docker Proxy Edition backend behavior', () => {
       process.env.PPGW_DOCKER = '1'
       process.env.PPGW_WEB_PASSWORD = 'secret-pass-1'
 
-      const {
-        ensureInitialWebPasswordFromEnv,
-        getWebAuthStatus,
-        verifyPassword
-      } = await import('./auth')
+      const { ensureInitialWebPasswordFromEnv, getWebAuthStatus, verifyPassword } =
+        await import('./auth')
       const { agentGetGatewayConfig } = await import('./agentClient')
 
       await ensureInitialWebPasswordFromEnv()
@@ -265,6 +262,26 @@ describe('Docker Proxy Edition backend behavior', () => {
       expect(mocks.applyGatewayDnsBurn).not.toHaveBeenCalled()
     })
 
+    it('enforces allow-lan=true, wildcard bind-address, and fallback mixed-port in Docker mode even if profile disabled them', async () => {
+      process.env.PPGW_DOCKER = '1'
+      mocks.getControledMihomoConfig.mockResolvedValueOnce({
+        'mixed-port': 0,
+        'socks-port': 0,
+        port: 0,
+        'allow-lan': false,
+        'bind-address': '127.0.0.1'
+      })
+      const outPath = path.join(tempRoot, 'docker-enforced-lan.yaml')
+      const { generateProfile } = await import('../core/factory')
+
+      await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+      const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+      expect(parsed['allow-lan']).toBe(true)
+      expect(parsed['bind-address']).toBe('*')
+      expect(parsed['mixed-port']).toBe(7890)
+    })
+
     it('keeps gateway 127.0.0.1:1080 listener, routing-mark=255, and DNS burn when not Docker', async () => {
       const outPath = path.join(tempRoot, 'appliance-config.yaml')
       const { generateProfile } = await import('../core/factory')
@@ -304,12 +321,8 @@ describe('Docker Proxy Edition backend behavior', () => {
       const { ensureInitialWebPasswordFromEnv, verifyPassword } = await import('./auth')
       await ensureInitialWebPasswordFromEnv()
 
-      const {
-        agentExportBackup,
-        agentFactoryReset,
-        agentGetGatewayConfig,
-        agentImportBackup
-      } = await import('./agentClient')
+      const { agentExportBackup, agentFactoryReset, agentGetGatewayConfig, agentImportBackup } =
+        await import('./agentClient')
 
       const backupBuf = await agentExportBackup()
       expect(backupBuf.length).toBeGreaterThan(0)
@@ -347,15 +360,7 @@ describe('Docker Proxy Edition backend behavior', () => {
       mkdirSync(evilSrc, { recursive: true })
       writeFileSync(path.join(evilSrc, 'pwned.txt'), 'nope', 'utf-8')
       const evilTar = path.join(tempRoot, 'traversal.tar.gz')
-      execFileSync('tar', [
-        '-czf',
-        evilTar,
-        '--transform',
-        's,^,../,',
-        '-C',
-        evilSrc,
-        'pwned.txt'
-      ])
+      execFileSync('tar', ['-czf', evilTar, '--transform', 's,^,../,', '-C', evilSrc, 'pwned.txt'])
       const evilBuf = readFileSync(evilTar)
 
       const { agentImportBackup } = await import('./agentClient')
@@ -363,4 +368,3 @@ describe('Docker Proxy Edition backend behavior', () => {
     })
   })
 })
-

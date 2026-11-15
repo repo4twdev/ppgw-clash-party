@@ -198,19 +198,20 @@ const Connections: React.FC = () => {
 
   useEffect(() => {
     let pendingInfo: IMihomoConnectionsInfo | undefined
+    let hiddenLatestInfo: IMihomoConnectionsInfo | undefined
     let frameId: number | undefined
 
     const updateConnections = (info: IMihomoConnectionsInfo): void => {
       setConnectionsInfo(info)
 
-      if (!info.connections) return
+      const rawConnections = info.connections ?? []
       // O(n+m) merge using Map instead of O(n²) unionWith
       const allConnsMap = new Map(allConnectionsRef.current.map((c) => [c.id, c]))
       activeConnectionsRef.current.forEach((c) => allConnsMap.set(c.id, c))
       const allConns = Array.from(allConnsMap.values())
 
       const prevConnMap = new Map(activeConnectionsRef.current.map((c) => [c.id, c]))
-      const activeConns = info.connections.map((conn) => {
+      const activeConns = rawConnections.map((conn) => {
         const preConn = prevConnMap.get(conn.id)
         return {
           ...conn,
@@ -237,10 +238,7 @@ const Connections: React.FC = () => {
       cachedConnections = sliced
     }
 
-    const handler = (_e: unknown, ...args: unknown[]): void => {
-      const info = args[0] as IMihomoConnectionsInfo | undefined
-      if (!info || document.hidden) return
-
+    const scheduleUpdate = (info: IMihomoConnectionsInfo): void => {
       pendingInfo = info
       if (frameId !== undefined) return
       frameId = window.requestAnimationFrame(() => {
@@ -251,15 +249,37 @@ const Connections: React.FC = () => {
       })
     }
 
+    const handler = (_e: unknown, ...args: unknown[]): void => {
+      const info = args[0] as IMihomoConnectionsInfo | undefined
+      if (!info) return
+      if (document.hidden) {
+        hiddenLatestInfo = info
+        return
+      }
+      hiddenLatestInfo = undefined
+      scheduleUpdate(info)
+    }
+
+    const onVisibilityChange = (): void => {
+      if (!document.hidden && hiddenLatestInfo) {
+        const latest = hiddenLatestInfo
+        hiddenLatestInfo = undefined
+        scheduleUpdate(latest)
+      }
+    }
+
     let unsubscribe: (() => void) | null = null
     if (!isPaused) {
       unsubscribe = window.electron.ipcRenderer.on('mihomoConnections', handler)
+      document.addEventListener('visibilitychange', onVisibilityChange)
     }
 
     return (): void => {
       unsubscribe?.()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       if (frameId !== undefined) window.cancelAnimationFrame(frameId)
       pendingInfo = undefined
+      hiddenLatestInfo = undefined
     }
   }, [isPaused])
 

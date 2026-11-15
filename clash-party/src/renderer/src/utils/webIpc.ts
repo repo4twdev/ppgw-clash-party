@@ -33,7 +33,11 @@ export function getWebPortRuntime(): number {
   return webPortFlag
 }
 
+const STICKY_EVENT_CHANNELS = new Set(['mihomoTraffic', 'mihomoMemory', 'mihomoConnections'])
+const WS_HEARTBEAT_INTERVAL_MS = 25000
+
 const listenerMap = new Map<string, Set<IpcListener>>()
+const latestStickyEvents = new Map<string, unknown[]>()
 let ws: WebSocket | null = null
 let wsConnected = false
 let reqSeq = 0
@@ -43,8 +47,28 @@ const pendingCalls = new Map<
 >()
 const sendQueue: string[] = []
 let reconnectTimer: number | undefined
+let heartbeatTimer: number | undefined
+
+function stopHeartbeat(): void {
+  if (heartbeatTimer !== undefined) {
+    window.clearInterval(heartbeatTimer)
+    heartbeatTimer = undefined
+  }
+}
+
+function startHeartbeat(socket: WebSocket): void {
+  stopHeartbeat()
+  heartbeatTimer = window.setInterval(() => {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'ping', id: ++reqSeq }))
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS)
+}
 
 function dispatchServerEvent(channel: string, args: unknown[]): void {
+  if (STICKY_EVENT_CHANNELS.has(channel)) {
+    latestStickyEvents.set(channel, args)
+  }
   const listeners = listenerMap.get(channel)
   if (!listeners || listeners.size === 0) return
   const fakeEvent = {} as Electron.IpcRendererEvent
@@ -74,6 +98,7 @@ export function connectWebIpcSocket(): void {
       window.clearTimeout(reconnectTimer)
       reconnectTimer = undefined
     }
+    startHeartbeat(socket)
     while (sendQueue.length > 0 && socket.readyState === WebSocket.OPEN) {
       const payload = sendQueue.shift()
       if (payload) socket.send(payload)
@@ -110,6 +135,7 @@ export function connectWebIpcSocket(): void {
     wsConnected = false
     if (ws === socket) {
       ws = null
+      stopHeartbeat()
     }
     // 1008 / HTTP 401 upgrade rejection -> trigger auth recheck
     if (ev.code === 1008) {
@@ -190,6 +216,18 @@ export function installWebIpcShim(): void {
           listenerMap.set(channel, set)
         }
         set.add(listener)
+        const cachedArgs = latestStickyEvents.get(channel)
+        if (cachedArgs) {
+          queueMicrotask(() => {
+            if (listenerMap.get(channel)?.has(listener)) {
+              try {
+                listener({} as Electron.IpcRendererEvent, ...cachedArgs)
+              } catch {
+                // ignore listener errors
+              }
+            }
+          })
+        }
         return () => {
           set?.delete(listener)
           if (set && set.size === 0) {

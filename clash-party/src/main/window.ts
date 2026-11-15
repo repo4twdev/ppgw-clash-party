@@ -10,7 +10,7 @@ import { dataDir } from './utils/dirs'
 import { mainWindowLogger } from './utils/logger'
 import { atomicWriteFileSync } from './utils/safeFile'
 import { isHttpUrl } from './utils/url'
-import { broadcastWebEvent } from './webserver/eventBus'
+import { broadcastWebEvent, hasWebEventSubscribers } from './webserver/eventBus'
 
 interface WindowState {
   width: number
@@ -238,16 +238,19 @@ async function createWindowInternal(): Promise<void> {
   mainWindow.webContents.on('did-finish-load', () => {
     mainFrameRetryCount = 0
   })
-  mainWindow.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, _validatedURL, isMainFrame) => {
-    if (!isMainFrame || errorCode === -3) return
-    if (mainFrameRetryCount >= 3) return
-    mainFrameRetryCount += 1
-    setTimeout(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.reload()
-      }
-    }, 500)
-  })
+  mainWindow.webContents.on(
+    'did-fail-load',
+    (_event, errorCode, _errorDescription, _validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return
+      if (mainFrameRetryCount >= 3) return
+      mainFrameRetryCount += 1
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.reload()
+        }
+      }, 500)
+    }
+  )
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     void mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
@@ -277,7 +280,7 @@ export function installHeadlessWindowStub(): void {
   if (mainWindow) return
   mainWindow = {
     isDestroyed: () => false,
-    isVisible: () => false,
+    isVisible: () => hasWebEventSubscribers(),
     isMaximized: () => false,
     isMinimized: () => false,
     isFullScreen: () => false,
