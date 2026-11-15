@@ -155,6 +155,102 @@ body:has([data-open='true'] [role='menu']) .app-drag {
   overflow: hidden;
 }
 
+.sider-card {
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    scale 180ms ease,
+    transform 180ms ease;
+}
+
+@media (hover: hover) {
+  .sider-card:not([data-active='true']):hover {
+    background-color: hsl(var(--heroui-content2));
+    background-color: color-mix(
+      in srgb,
+      hsl(var(--heroui-primary)) 24%,
+      hsl(var(--heroui-content1))
+    );
+  }
+}
+
+.sider-card button {
+  transform: none;
+}
+
+.sider-card button.pointer-events-none {
+  transition: none;
+}
+
+.sider-card button:not(.pointer-events-none) {
+  transition:
+    background-color 140ms ease,
+    opacity 140ms ease;
+}
+
+.sider-card:not([data-active='true']) button:not(.pointer-events-none)[data-hover='true'] {
+  background-color: hsl(var(--heroui-content3));
+  background-color: color-mix(in srgb, hsl(var(--heroui-primary)) 36%, hsl(var(--heroui-content1)));
+}
+
+.sider-card[data-active='true'] button:not(.pointer-events-none)[data-hover='true'] {
+  background-color: color-mix(
+    in srgb,
+    hsl(var(--heroui-primary-foreground)) 20%,
+    hsl(var(--heroui-primary))
+  );
+}
+
+.sider-card[data-animated='false'],
+.sider-card[data-animated='false'] button {
+  transition: none;
+}
+
+.sider-item {
+  background-color: transparent;
+  transition: background-color 140ms ease;
+}
+
+.sider-item[data-active='true'] {
+  background-color: hsl(var(--heroui-primary));
+}
+
+@media (hover: hover) {
+  .sider-item:not([data-active='true']):hover {
+    background-color: hsl(var(--heroui-content2));
+    background-color: color-mix(
+      in srgb,
+      hsl(var(--heroui-primary)) 18%,
+      hsl(var(--heroui-background))
+    );
+  }
+}
+
+.sider-item > button {
+  transform: none;
+  transition: color 140ms ease;
+}
+
+.sider-header-btn {
+  transform: none;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.sider-header-btn:not([data-active='true'])[data-hover='true'] {
+  background-color: hsl(var(--heroui-content2));
+  background-color: color-mix(
+    in srgb,
+    hsl(var(--heroui-primary)) 20%,
+    hsl(var(--heroui-background))
+  );
+}
+
+.sider-header-btn[data-animated='false'] {
+  transition: none;
+}
+
 /* Toast */
 .toast-enter {
   animation: toast-in 0.2s ease-out forwards;
@@ -271,14 +367,20 @@ body:has([data-open='true'] [role='menu']) .app-drag {
 
 .sider-rail[data-animated='false'],
 .sider-rail[data-animated='false'] .sider-rail-background,
-.sider-rail[data-animated='false'] :is(.sider-item-label, .sider-item-action) {
+.sider-rail[data-animated='false']
+  :is(.sider-item, .sider-item > button, .sider-item-label, .sider-item-action) {
   transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .sider-card,
+  .sider-card button,
+  .sider-item,
+  .sider-item > button,
+  .sider-header-btn,
   .sider-rail,
   .sider-rail-background,
-  .sider-rail :is(.sider-item-label, .sider-item-action),
+  .sider-rail :is(.sider-item, .sider-item > button, .sider-item-label, .sider-item-action),
   .sider-resize-handle[data-animated='true'] {
     transition: none;
   }

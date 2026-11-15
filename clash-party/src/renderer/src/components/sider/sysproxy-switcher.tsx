@@ -3,6 +3,7 @@ import { toast } from '@renderer/components/base/toast'
 import BorderSwitch from '@renderer/components/base/border-switch'
 import { useLocation } from 'react-router-dom'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
+import { getSiderCardClassName } from '@renderer/utils/sider'
 import { triggerSysProxy, updateTrayIconImmediate } from '@renderer/utils/ipc'
 import { useControledMihomoConfig } from '@renderer/hooks/use-controled-mihomo-config'
 import { AiOutlineGlobal } from 'react-icons/ai'
@@ -93,7 +94,10 @@ const SysproxySwitcher: React.FC<Props> = (props) => {
         ref={setNodeRef}
         {...attributes}
         {...listeners}
-        className={`${match ? 'bg-primary' : 'hover:bg-primary/30'} ${disableAnimations ? '' : `motion-reduce:transition-transform-background ${isDragging ? 'scale-[0.95] tap-highlight-transparent' : ''}`}`}
+        data-active={match}
+        data-animated={!disableAnimations}
+        disableAnimation={disableAnimations}
+        className={getSiderCardClassName(match, disableAnimations, isDragging)}
       >
         <CardBody className="pb-1 pt-0 px-0">
           <div className="flex justify-between">

@@ -10,6 +10,7 @@ import { useLocation } from 'react-router-dom'
 import PubSub from 'pubsub-js'
 import useSWR from 'swr'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
+import { getSiderCardClassName } from '@renderer/utils/sider'
 import { LuCpu } from 'react-icons/lu'
 import { useTranslation } from 'react-i18next'
 import SiderItem from './sider-item'
@@ -84,15 +85,13 @@ const MihomoCoreCard: React.FC<Props> = (props) => {
           ref={setNodeRef}
           {...attributes}
           {...listeners}
-          className={`${match ? 'bg-primary' : 'hover:bg-primary/30'} ${disableAnimations ? '' : `motion-reduce:transition-transform-background ${isDragging ? 'scale-[0.95] tap-highlight-transparent' : ''}`}`}
+          data-active={match}
+          data-animated={!disableAnimations}
+          disableAnimation={disableAnimations}
+          className={getSiderCardClassName(match, disableAnimations, isDragging)}
         >
           <CardBody>
-            <div
-              ref={setNodeRef}
-              {...attributes}
-              {...listeners}
-              className="flex min-w-0 items-center justify-between gap-2 h-[32px]"
-            >
+            <div className="flex min-w-0 items-center justify-between gap-2 h-[32px]">
               <h3
                 title={version?.version}
                 className={`min-w-0 flex-1 truncate text-md font-bold leading-[32px] ${match ? 'text-primary-foreground' : 'text-foreground'}`}
@@ -141,7 +140,10 @@ const MihomoCoreCard: React.FC<Props> = (props) => {
           ref={setNodeRef}
           {...attributes}
           {...listeners}
-          className={`${match ? 'bg-primary' : 'hover:bg-primary/30'} ${disableAnimations ? '' : `motion-reduce:transition-transform-background ${isDragging ? 'scale-[0.95] tap-highlight-transparent' : ''}`}`}
+          data-active={match}
+          data-animated={!disableAnimations}
+          disableAnimation={disableAnimations}
+          className={getSiderCardClassName(match, disableAnimations, isDragging)}
         >
           <CardBody className="pb-1 pt-0 px-0">
             <div className="flex justify-between">

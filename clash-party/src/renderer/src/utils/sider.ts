@@ -33,9 +33,7 @@ export const SIDER_CARD_ROUTES: Record<SiderCardKey, string> = {
 
 export function mergeSiderOrder(saved: string[] = []): SiderCardKey[] {
   const activeKeys = getActiveSiderKeys()
-  const valid = saved.filter((key): key is SiderCardKey =>
-    activeKeys.includes(key as SiderCardKey)
-  )
+  const valid = saved.filter((key): key is SiderCardKey => activeKeys.includes(key as SiderCardKey))
   const missing = activeKeys.filter((key) => !valid.includes(key))
   return [...valid, ...missing]
 }
@@ -50,4 +48,19 @@ export function getSiderCardRoute(card?: string): string {
 
 export function getSiderCardByPath(pathname: string): SiderCardKey | undefined {
   return getActiveSiderKeys().find((key) => SIDER_CARD_ROUTES[key] === pathname)
+}
+
+export function getSiderCardClassName(
+  match: boolean,
+  disableAnimations: boolean,
+  isDragging: boolean
+): string {
+  const classes = ['sider-card']
+  if (match) {
+    classes.push('bg-primary')
+  }
+  if (!disableAnimations && isDragging) {
+    classes.push('scale-[0.95]', 'tap-highlight-transparent')
+  }
+  return classes.join(' ')
 }

@@ -266,7 +266,11 @@ const App: React.FC = () => {
                 </div>
                 <Button
                   size="sm"
-                  className="app-nodrag"
+                  disableRipple
+                  data-active={location.pathname.includes('/settings')}
+                  data-animated={!disableAnimations}
+                  disableAnimation={disableAnimations}
+                  className="app-nodrag sider-header-btn"
                   isIconOnly
                   color={location.pathname.includes('/settings') ? 'primary' : 'default'}
                   variant={location.pathname.includes('/settings') ? 'solid' : 'light'}

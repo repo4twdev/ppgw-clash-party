@@ -26,15 +26,17 @@ export default function SiderItem({
   return (
     <div
       data-expanded={expanded}
-      className={`${className} sider-item mx-2 flex h-8 shrink-0 items-center rounded-lg ${active ? 'bg-primary text-primary-foreground' : 'hover:bg-primary/10'}`}
+      data-active={active}
+      className={`${className} sider-item mx-2 flex h-8 shrink-0 items-center rounded-lg ${active ? 'bg-primary text-primary-foreground' : ''}`}
     >
       <Button
         size="sm"
+        disableRipple
         aria-label={title}
         aria-current={active ? 'page' : undefined}
         onPress={() => navigate(route)}
         variant="light"
-        className={`h-8 min-w-0 flex-1 justify-start gap-0 p-0 bg-transparent data-[hover=true]:bg-transparent ${active ? 'text-primary-foreground' : ''}`}
+        className={`h-8 min-w-0 flex-1 justify-start gap-0 p-0 bg-transparent data-[hover=true]:bg-transparent data-[pressed=true]:scale-100 ${active ? 'text-primary-foreground' : ''}`}
       >
         <span
           style={{ width: 'var(--sider-icon-width, 44px)' }}

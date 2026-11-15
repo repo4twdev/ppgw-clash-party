@@ -8,6 +8,7 @@ import { patchControledMihomoConfig, setControlDns, getLocalConfig } from '@rend
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
+import { getSiderCardClassName } from '@renderer/utils/sider'
 import { useActiveProfile } from '@renderer/hooks/use-active-profile'
 import React, { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -129,7 +130,10 @@ const DNSCard: React.FC<Props> = (props) => {
         ref={setNodeRef}
         {...attributes}
         {...listeners}
-        className={`${match ? 'bg-primary' : 'hover:bg-primary/30'} ${disableAnimations ? '' : `motion-reduce:transition-transform-background ${isDragging ? 'scale-[0.95] tap-highlight-transparent' : ''}`}`}
+        data-active={match}
+        data-animated={!disableAnimations}
+        disableAnimation={disableAnimations}
+        className={getSiderCardClassName(match, disableAnimations, isDragging)}
       >
         <CardBody className="pb-1 pt-0 px-0">
           <div className="flex justify-between">

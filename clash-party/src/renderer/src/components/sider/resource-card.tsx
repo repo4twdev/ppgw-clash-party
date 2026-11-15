@@ -5,6 +5,7 @@ import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { IoLayersOutline } from 'react-icons/io5'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
+import { getSiderCardClassName } from '@renderer/utils/sider'
 import { useTranslation } from 'react-i18next'
 import SiderItem from './sider-item'
 
@@ -59,7 +60,10 @@ const ResourceCard: React.FC<Props> = (props) => {
         ref={setNodeRef}
         {...attributes}
         {...listeners}
-        className={`${match ? 'bg-primary' : 'hover:bg-primary/30'} ${disableAnimations ? '' : `motion-reduce:transition-transform-background ${isDragging ? 'scale-[0.95] tap-highlight-transparent' : ''}`}`}
+        data-active={match}
+        data-animated={!disableAnimations}
+        disableAnimation={disableAnimations}
+        className={getSiderCardClassName(match, disableAnimations, isDragging)}
       >
         <CardBody className="pb-1 pt-0 px-0">
           <div className="flex justify-between">

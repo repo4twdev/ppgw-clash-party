@@ -7,6 +7,7 @@ import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { IoLink } from 'react-icons/io5'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
+import { getSiderCardClassName } from '@renderer/utils/sider'
 import { useControledMihomoConfig } from '@renderer/hooks/use-controled-mihomo-config'
 import { platform } from '@renderer/utils/init'
 import { getTrayTrafficStyle, updateTrayIcon } from '@renderer/utils/ipc'
@@ -243,7 +244,10 @@ const ConnCard: React.FC<Props> = (props) => {
             ref={setNodeRef}
             {...attributes}
             {...listeners}
-            className={`${match ? 'bg-primary' : 'hover:bg-primary/30'} ${disableAnimations ? '' : `motion-reduce:transition-transform-background ${isDragging ? 'scale-[0.95] tap-highlight-transparent' : ''}`}`}
+            data-active={match}
+            data-animated={!disableAnimations}
+            disableAnimation={disableAnimations}
+            className={getSiderCardClassName(match, disableAnimations, isDragging)}
           >
             {!hideConnectionCardWave && (
               <div className="w-full h-full absolute top-0 left-0 pointer-events-none overflow-hidden rounded-[14px]">
@@ -296,7 +300,10 @@ const ConnCard: React.FC<Props> = (props) => {
           ref={setNodeRef}
           {...attributes}
           {...listeners}
-          className={`${match ? 'bg-primary' : 'hover:bg-primary/30'} ${disableAnimations ? '' : `motion-reduce:transition-transform-background ${isDragging ? 'scale-[0.95] tap-highlight-transparent' : ''}`}`}
+          data-active={match}
+          data-animated={!disableAnimations}
+          disableAnimation={disableAnimations}
+          className={getSiderCardClassName(match, disableAnimations, isDragging)}
         >
           <CardBody className="pb-1 pt-0 px-0">
             <div className="flex justify-between">
