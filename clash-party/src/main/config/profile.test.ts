@@ -6,6 +6,7 @@ import { addProfileUpdater } from '../core/profileUpdater'
 import { getOverrideConfig, updateOverrideConfig } from './override'
 import {
   addProfileItem,
+  changeCurrentProfile,
   createProfile,
   getProfileImportInfo,
   getProfileConfig,
@@ -42,7 +43,10 @@ const mocks = vi.hoisted(() => ({
   yamlMaxAliasCount: 100
 }))
 
-vi.mock('electron', () => ({ app: { getVersion: () => '2.0.0' } }))
+vi.mock('electron', () => ({
+  app: { getVersion: () => '2.0.0' },
+  BrowserWindow: { getAllWindows: () => [] }
+}))
 vi.mock('fs/promises', async (importOriginal) => {
   const orig = await importOriginal<typeof import('fs/promises')>()
   const readFile = orig.readFile as (p: string, o?: unknown) => Promise<unknown>
@@ -123,7 +127,8 @@ vi.mock('./app', () => ({
     })
 }))
 vi.mock('./controledMihomo', () => ({
-  getControledMihomoConfig: () => Promise.resolve({ 'mixed-port': 7890 })
+  getControledMihomoConfig: () => Promise.resolve({ 'mixed-port': 7890 }),
+  writeLocalSharedConfig: vi.fn()
 }))
 vi.mock('./plugin', () => ({
   getPluginItem: mocks.getPluginItem,
@@ -763,5 +768,110 @@ describe('plugin subscription validation follow-ups (V7 regressions)', () => {
       interval: 30,
       autoUpdate: false
     })
+  })
+})
+
+describe('standalone subscription import and profile switching', () => {
+  it('auto-activates the first imported subscription when only the initial default profile exists', async () => {
+    writeFileSync(
+      join(testDir, 'profile.yaml'),
+      'current: default\nitems:\n  - id: default\n    type: local\n    name: 空白配置\n'
+    )
+    writeFileSync(join(testDir, 'profiles', 'default.yaml'), 'proxies: []\n')
+    await getProfileConfig(true)
+
+    const first = await addProfileItem({
+      type: 'remote',
+      name: 'First Sub',
+      url: 'https://example.test/first.yaml'
+    })
+
+    expect(existsSync(join(testDir, 'profiles', `${first.id}.yaml`))).toBe(true)
+    expect(existsSync(join(testDir, 'profiles', 'local.yaml'))).toBe(false)
+    expect((await getProfileConfig()).current).toBe(first.id)
+    expect(mocks.restartCore).toHaveBeenCalledOnce()
+
+    mocks.restartCore.mockClear()
+    const second = await addProfileItem({
+      type: 'remote',
+      name: 'Second Sub',
+      url: 'https://example.test/second.yaml'
+    })
+
+    expect((await getProfileConfig()).current).toBe(first.id)
+    expect(mocks.restartCore).not.toHaveBeenCalled()
+
+    await changeCurrentProfile(second.id)
+    expect((await getProfileConfig()).current).toBe(second.id)
+    expect(readFileSync(join(testDir, 'profile.yaml'), 'utf8')).toContain(`current: ${second.id}`)
+    expect(mocks.restartCore).toHaveBeenCalledOnce()
+  })
+
+  it('ignores orphan local.yaml when no local profile exists in profile.yaml', async () => {
+    writeFileSync(
+      join(testDir, 'profiles', 'local.yaml'),
+      [
+        'proxy-providers:',
+        '  Remote:',
+        '    type: http',
+        '    url: https://example.test/sub.yaml',
+        'proxy-groups:',
+        '  - name: PROXY',
+        '    type: select',
+        '    use:',
+        '      - Remote',
+        'rules:',
+        '  - MATCH,PROXY',
+        ''
+      ].join('\n')
+    )
+    await updateProfileItem({
+      ...(await requireProfileItem('remote')),
+      url: 'https://example.test/sub.yaml'
+    })
+    mocks.generateProfile.mockClear()
+
+    await addProfileItem(await requireProfileItem('remote'))
+    expect(mocks.generateProfile).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ profileId: 'remote', updateRuntimeConfig: false })
+    )
+
+    writeFileSync(
+      join(testDir, 'profile.yaml'),
+      'current: default\nitems:\n  - id: default\n    type: local\n    name: 空白配置\n  - id: remote\n    type: remote\n    name: Remote\n    url: https://example.test/sub.yaml\n'
+    )
+    await getProfileConfig(true)
+    mocks.restartCore.mockClear()
+
+    await changeCurrentProfile('remote')
+    expect((await getProfileConfig()).current).toBe('remote')
+    expect(mocks.restartCore).toHaveBeenCalledOnce()
+  })
+
+  it('detaches a linked subscription from local.yaml when updateProfileItem is called with null sourceOptions', async () => {
+    writeFileSync(
+      join(testDir, 'profile.yaml'),
+      'current: local\nitems:\n  - id: local\n    type: local\n    name: 本地配置\n'
+    )
+    await getProfileConfig(true)
+
+    const imported = await addProfileItem(
+      {
+        type: 'remote',
+        name: 'Linked Sub',
+        url: 'https://example.test/linked.yaml'
+      },
+      { mode: 'group' }
+    )
+
+    expect(readFileSync(join(testDir, 'profiles', 'local.yaml'), 'utf8')).toContain(
+      'https://example.test/linked.yaml'
+    )
+
+    await updateProfileItem(imported, null)
+    expect(readFileSync(join(testDir, 'profiles', 'local.yaml'), 'utf8')).not.toContain(
+      'https://example.test/linked.yaml'
+    )
   })
 })

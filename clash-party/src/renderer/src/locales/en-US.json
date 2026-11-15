@@ -910,6 +910,7 @@
   "profiles.localNodes": "Local Nodes",
   "profiles.exportLocal": "Export Config",
   "profiles.editInfo.source.title": "Import mode",
+  "profiles.editInfo.source.profile": "Standalone Profile",
   "profiles.editInfo.source.group": "Proxy Provider",
   "profiles.editInfo.source.nodes": "Individual Nodes",
   "profiles.saveDraft": "Save Draft",

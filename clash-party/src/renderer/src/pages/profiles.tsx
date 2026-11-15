@@ -16,12 +16,7 @@ import PluginInstallModal from '@renderer/components/plugins/plugin-install-moda
 import EditInfoModal from '@renderer/components/profiles/edit-info-modal'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
 import { usePluginConfig } from '@renderer/hooks/use-plugin-config'
-import {
-  getFilePath,
-  getLocalConfig,
-  readTextFile,
-  updatePluginProfile
-} from '@renderer/utils/ipc'
+import { getFilePath, getLocalConfig, readTextFile, updatePluginProfile } from '@renderer/utils/ipc'
 import type { KeyboardEvent } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MdContentPaste } from 'react-icons/md'
@@ -41,6 +36,7 @@ import useSWR from 'swr'
 import { useTranslation } from 'react-i18next'
 import { parse } from 'yaml'
 import { subscribePluginFile, takePendingPluginFile } from '@renderer/utils/plugin-file-open'
+import { isLocalProfile } from '../../../shared/local-config'
 
 const Profiles: React.FC = () => {
   const { t } = useTranslation()
@@ -62,13 +58,14 @@ const Profiles: React.FC = () => {
   const [url, setUrl] = useState('')
   const [, setNow] = useState(new Date())
   const { pluginConfig, mutatePluginConfig } = usePluginConfig()
-  const { data: localConfig } = useSWR('getLocalConfig', getLocalConfig)
+  const hasLocalProfile = useMemo(() => items.some((item) => isLocalProfile(item)), [items])
+  const { data: localConfig } = useSWR(hasLocalProfile ? 'getLocalConfig' : null, getLocalConfig)
   const localSourceIds = useMemo(
     () =>
       new Set(
         items
           .filter((item) => {
-            if (!localConfig) return false
+            if (!hasLocalProfile || !localConfig || isLocalProfile(item)) return false
             const providers = parse(localConfig.draft.modules['proxy-providers'])
             const proxies = parse(localConfig.draft.modules.proxies)
             const nodePrefix = `[${item.name}] `
@@ -99,7 +96,7 @@ const Profiles: React.FC = () => {
           })
           .map((item) => item.id)
       ),
-    [items, localConfig]
+    [hasLocalProfile, items, localConfig]
   )
   const [showPluginImport, setShowPluginImport] = useState(false)
   const [pluginDropFile, setPluginDropFile] = useState<File | null>(null)
@@ -107,7 +104,13 @@ const Profiles: React.FC = () => {
   // bump per .cpx drop -> remount modal so it loads the new file even when open
   const [pluginDropSeq, setPluginDropSeq] = useState(0)
   const isUrlEmpty = url.trim() === ''
-  const sensors = useSensors(useSensor(PointerSensor))
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: {
+        distance: 8
+      }
+    })
+  )
   const handleImport = async (): Promise<void> => {
     setImportItem({
       name: '',
@@ -418,20 +421,16 @@ const Profiles: React.FC = () => {
             {sortedItems.map((item) => (
               <ProfileItem
                 key={item.id}
-                isCurrent={item.id === current && !localSourceIds.has(item.id)}
+                isCurrent={item.id === current}
                 isSource={localSourceIds.has(item.id)}
                 addProfileItem={addProfileItem}
                 removeProfileItem={removeProfileItem}
                 mutateProfileConfig={mutateProfileConfig}
                 updateProfileItem={updateProfileItem}
                 info={item}
-                onPress={
-                  localSourceIds.has(item.id)
-                    ? undefined
-                    : async () => {
-                        await changeCurrentProfile(item.id)
-                      }
-                }
+                onPress={async () => {
+                  await changeCurrentProfile(item.id)
+                }}
               />
             ))}
           </SortableContext>

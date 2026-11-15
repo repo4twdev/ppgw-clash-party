@@ -20,6 +20,7 @@ import {
   Tooltip
 } from '@heroui/react'
 import { toast } from '@renderer/components/base/toast'
+import { showError } from '@renderer/utils/error-display'
 import React, { useEffect, useState } from 'react'
 import { useOverrideConfig } from '@renderer/hooks/use-override-config'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
@@ -41,7 +42,11 @@ import { useTranslation } from 'react-i18next'
 import { isValidCron } from 'cron-validator'
 import { parse } from 'yaml'
 import SettingItem from '../base/base-setting-item'
-import type { LocalObject, LocalSubscriptionOptions } from '../../../../shared/local-config'
+import {
+  isLocalProfile,
+  type LocalObject,
+  type LocalSubscriptionOptions
+} from '../../../../shared/local-config'
 import ProviderOptions from '../local/provider-options'
 import type { HeaderRow } from '../local/provider-fields'
 
@@ -54,15 +59,19 @@ interface Props {
   onClose: () => void
 }
 const EditInfoModal: React.FC<Props> = (props) => {
-  const { item, mode = 'edit', updateProfileItem, addProfileItem, onImported, onClose } = props
-  const { mutateProfileConfig } = useProfileConfig()
+  const { item, mode = 'edit', onImported, onClose } = props
+  const { profileConfig, mutateProfileConfig } = useProfileConfig()
   const { mutate } = useSWRConfig()
+  const hasLocalProfile = Boolean(
+    profileConfig?.items?.some((candidate) => isLocalProfile(candidate))
+  )
   const [localOptions, setLocalOptions] = useState<LocalSubscriptionOptions>({
     mode: 'group'
   })
   const [localGroupNames, setLocalGroupNames] = useState<string[]>([])
   const [sourceGroupsLoaded, setSourceGroupsLoaded] = useState(false)
-  const [isSourceProfile, setIsSourceProfile] = useState(mode === 'import')
+  const [isSourceProfile, setIsSourceProfile] = useState(false)
+  const [wasSourceProfile, setWasSourceProfile] = useState(false)
   const [providerHeaders, setProviderHeaders] = useState<HeaderRow[]>([])
   const [outbounds, setOutbounds] = useState<string[]>(['DIRECT'])
   const [optionsLoaded, setOptionsLoaded] = useState(false)
@@ -73,7 +82,7 @@ const EditInfoModal: React.FC<Props> = (props) => {
     ...item
   })
   const isImportMode = mode === 'import'
-  const asSource = isImportMode || isSourceProfile
+  const asSource = isSourceProfile
   const inputWidth = asSource
     ? 'w-[65%] min-w-0'
     : 'w-[400px] md:w-[400px] lg:w-[600px] xl:w-[800px]'
@@ -132,6 +141,13 @@ const EditInfoModal: React.FC<Props> = (props) => {
   ])
   useEffect(() => {
     if (isImportMode) return
+    if (!hasLocalProfile) {
+      setIsSourceProfile(false)
+      setWasSourceProfile(false)
+      setSourceGroupsLoaded(false)
+      setOptionsLoaded(true)
+      return
+    }
     let active = true
     getLocalConfig()
       .then((state) => {
@@ -194,7 +210,9 @@ const EditInfoModal: React.FC<Props> = (props) => {
                   }))
                 }
               : undefined)
-        setIsSourceProfile(Boolean(source))
+        const linked = Boolean(source)
+        setIsSourceProfile(linked)
+        setWasSourceProfile(linked)
         const groups = parse(state.draft.modules['proxy-groups'])
         const names = Array.isArray(groups)
           ? groups
@@ -275,7 +293,7 @@ const EditInfoModal: React.FC<Props> = (props) => {
     return () => {
       active = false
     }
-  }, [isImportMode, item.id, item.name, item.url])
+  }, [hasLocalProfile, isImportMode, item.id, item.name, item.url])
   useEffect(() => {
     if (!asSource) return
     let active = true
@@ -341,20 +359,23 @@ const EditInfoModal: React.FC<Props> = (props) => {
         }
         await mutate('getLocalConfig')
       } else if (isImportMode) {
-        if (!addProfileItem) throw new Error('Missing profile import handler')
-        await addProfileItem(updatedItem)
+        const imported = await importProfile(updatedItem)
+        onImported?.(imported)
       } else {
-        if (!updateProfileItem) throw new Error('Missing profile update handler')
-        await updateProfileItem(updatedItem)
+        await saveProfile(updatedItem, wasSourceProfile ? null : undefined)
         await addProfileUpdater(updatedItem)
-        if (isSourceProfile) await mutate('getLocalConfig')
+        if (wasSourceProfile) await mutate('getLocalConfig')
         await mihomoHotReloadConfig()
       }
+      mutateProfileConfig()
+      window.electron.ipcRenderer.send('updateTrayMenu')
       onClose()
     } catch (e) {
-      toast.error(String(e))
+      await showError(
+        e,
+        t(isImportMode ? 'common.error.addProfileFailed' : 'common.error.updateProfileFailed')
+      )
     } finally {
-      if (asSource) mutateProfileConfig()
       setSaving(false)
     }
   }
@@ -418,19 +439,25 @@ const EditInfoModal: React.FC<Props> = (props) => {
           onValueChange={(customHome) => setValues({ ...values, customHome })}
         />
       </SettingItem>
-      {(isImportMode || isSourceProfile) && (
+      {hasLocalProfile && !isLocalProfile(item) && (
         <SettingItem title={t('profiles.editInfo.source.title')}>
           <Tabs
             size="sm"
             aria-label={t('profiles.editInfo.source.title')}
-            selectedKey={localOptions.mode}
+            selectedKey={isSourceProfile ? localOptions.mode : 'profile'}
             onSelectionChange={(key) => {
+              if (key === 'profile') {
+                setIsSourceProfile(false)
+                return
+              }
+              setIsSourceProfile(true)
               setLocalOptions({
                 ...localOptions,
                 mode: key as LocalSubscriptionOptions['mode']
               })
             }}
           >
+            <Tab key="profile" title={t('profiles.editInfo.source.profile')} />
             <Tab key="group" title={t('profiles.editInfo.source.group')} />
             <Tab key="nodes" title={t('profiles.editInfo.source.nodes')} />
           </Tabs>

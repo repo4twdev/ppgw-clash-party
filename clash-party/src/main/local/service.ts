@@ -6,6 +6,7 @@ import { getAppConfig } from '../config/app'
 import { atomicWriteFile } from '../utils/safeFile'
 import { deepMerge } from '../utils/merge'
 import {
+  isLocalProfile,
   LOCAL_BUILTIN_OUTBOUNDS,
   LOCAL_GENERAL_CONFIG_KEYS,
   LOCAL_MODULES,
@@ -770,8 +771,79 @@ export async function removeLocalSource(id: string): Promise<LocalPreview> {
   })
 }
 
-export async function detachLocalSource(profileId: string): Promise<void> {
-  await withLocalProfileRemoval(profileId, async () => {})
+function detachDraftForProfile(
+  draft: LocalDraft,
+  profileId: string,
+  item?: IProfileItem
+): { draft: LocalDraft; changed: boolean } {
+  let changed = false
+  const sources = draft.sources.filter((source) => {
+    if (source.profileId === profileId) {
+      changed = true
+      return false
+    }
+    return true
+  })
+  const modules = { ...draft.modules }
+  if (item) {
+    const providers = parse(modules['proxy-providers'])
+    if (isRecord(providers)) {
+      let providersChanged = false
+      for (const [name, value] of Object.entries(providers)) {
+        if (
+          name === item.name ||
+          (isRecord(value) && Boolean(item.url) && value.url === item.url)
+        ) {
+          delete providers[name]
+          providersChanged = true
+        }
+      }
+      if (providersChanged) {
+        modules['proxy-providers'] = stringify(providers)
+        changed = true
+      }
+    }
+    if (item.name) {
+      const prefix = `[${item.name}] `
+      const nodes = parse(modules.proxies)
+      if (Array.isArray(nodes)) {
+        const nextNodes = nodes.filter(
+          (node) =>
+            !(isRecord(node) && typeof node.name === 'string' && node.name.startsWith(prefix))
+        )
+        if (nextNodes.length !== nodes.length) {
+          modules.proxies = stringify(nextNodes)
+          changed = true
+        }
+      }
+    }
+  }
+  return changed
+    ? { draft: { ...draft, sources, modules }, changed: true }
+    : { draft, changed: false }
+}
+
+export async function detachLocalSource(
+  profileId: string,
+  previousItem?: IProfileItem
+): Promise<void> {
+  await localWriteQueue.run(async () => {
+    const { getProfileConfig, getProfileItem } = await import('../config/profile')
+    const profileCfg = await getProfileConfig()
+    if (!profileCfg.items.some((candidate) => isLocalProfile(candidate))) return
+    const target = previousItem ?? (await getProfileItem(profileId))
+    const state = await getLocalState()
+    const nextDraft = detachDraftForProfile(state.draft, profileId, target)
+    const nextPublished = detachDraftForProfile(state.published, profileId, target)
+    if (!nextDraft.changed && !nextPublished.changed) return
+    const result = await commitLocalState(state, {
+      ...state,
+      revision: state.revision + 1,
+      draft: nextDraft.draft,
+      published: nextPublished.draft
+    })
+    if (result.errors.length) throw new Error(result.errors.join('\n'))
+  })
 }
 
 export async function withLocalProfileRemoval<T>(
