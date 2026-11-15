@@ -9,9 +9,9 @@ import {
 } from 'react-icons/io5'
 import BasePage from '@renderer/components/base/base-page'
 import { gatewayGetConfig } from '@renderer/utils/ipc'
+import { buildSbWebIframeSrc, getSbWebBaseUrl, type SbWebSection } from '@renderer/utils/sbweb'
 import { isBrowserMode } from '@renderer/utils/webIpc'
 
-type SbWebSection = 'netrec' | 'probe' | 'tunnel'
 type SbWebStatus = 'checking' | 'ready' | 'offline' | 'disabled'
 
 const SbWebPage: React.FC = () => {
@@ -21,12 +21,7 @@ const SbWebPage: React.FC = () => {
   const [status, setStatus] = useState<SbWebStatus>('checking')
   const [errorDetail, setErrorDetail] = useState<string>('')
 
-  const baseUrl = useMemo(() => {
-    if (isBrowserMode) {
-      return '/ui/'
-    }
-    return 'http://127.0.0.1:17880/ui/'
-  }, [])
+  const baseUrl = useMemo(() => getSbWebBaseUrl(isBrowserMode), [])
 
   useEffect(() => {
     let cancelled = false
@@ -95,14 +90,7 @@ const SbWebPage: React.FC = () => {
     }
   }, [reloadKey])
 
-  const iframeSrc = useMemo(() => {
-    const hashMap: Record<SbWebSection, string> = {
-      netrec: '#traffic',
-      probe: '#rules',
-      tunnel: '#tunnel'
-    }
-    return `${baseUrl}${hashMap[section]}`
-  }, [baseUrl, section])
+  const iframeSrc = useMemo(() => buildSbWebIframeSrc(baseUrl, section), [baseUrl, section])
 
   return (
     <BasePage
@@ -157,7 +145,7 @@ const SbWebPage: React.FC = () => {
               variant="flat"
               isIconOnly
               title="在新标签页打开"
-              onPress={() => window.open(baseUrl, '_blank', 'noopener,noreferrer')}
+              onPress={() => window.open(iframeSrc, '_blank', 'noopener,noreferrer')}
             >
               <IoOpenOutline className="text-lg" />
             </Button>

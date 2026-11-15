@@ -16,18 +16,40 @@ export function getSbWebTarget(): { hostname: string; port: number } {
   }
 }
 
-function rewriteSbWebPath(originalUrl: string): { targetPath: string; strippedPrefix: boolean } {
-  if (originalUrl === '/sb-web' || originalUrl.startsWith('/sb-web/') || originalUrl.startsWith('/sb-web?')) {
+export function resolveSbWebEntryRedirect(originalUrl: string): string | null {
+  const qIdx = originalUrl.indexOf('?')
+  const pathname = qIdx >= 0 ? originalUrl.slice(0, qIdx) : originalUrl
+  const search = qIdx >= 0 ? originalUrl.slice(qIdx) : ''
+  if (pathname === '/sb-web' || pathname === '/sb-web/') {
+    return `/ui/${search}`
+  }
+  return null
+}
+
+export function rewriteSbWebPath(originalUrl: string): {
+  targetPath: string
+  strippedPrefix: boolean
+} {
+  if (
+    originalUrl === '/sb-web' ||
+    originalUrl.startsWith('/sb-web/') ||
+    originalUrl.startsWith('/sb-web?')
+  ) {
     const stripped = originalUrl.replace(/^\/sb-web/, '')
     if (!stripped || stripped === '/') {
       return { targetPath: '/ui/', strippedPrefix: true }
+    }
+    if (stripped.startsWith('?')) {
+      return { targetPath: `/ui/${stripped}`, strippedPrefix: true }
     }
     return { targetPath: stripped, strippedPrefix: true }
   }
   return { targetPath: originalUrl || '/ui/', strippedPrefix: false }
 }
 
-export async function checkSbWebHealth(timeoutMs = 1500): Promise<{ ok: boolean; target: string; error?: string }> {
+export async function checkSbWebHealth(
+  timeoutMs = 1500
+): Promise<{ ok: boolean; target: string; error?: string }> {
   const { hostname, port } = getSbWebTarget()
   const target = `http://${hostname}:${port}`
   return await new Promise((resolve) => {
@@ -61,6 +83,14 @@ export async function checkSbWebHealth(timeoutMs = 1500): Promise<{ ok: boolean;
 }
 
 export function proxySbWebHttp(req: Request, res: Response): void {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    const redirectLocation = resolveSbWebEntryRedirect(req.originalUrl)
+    if (redirectLocation) {
+      res.redirect(302, redirectLocation)
+      return
+    }
+  }
+
   const { hostname, port } = getSbWebTarget()
   const { targetPath, strippedPrefix } = rewriteSbWebPath(req.originalUrl)
 
@@ -118,11 +148,7 @@ export function proxySbWebHttp(req: Request, res: Response): void {
   req.pipe(upstream)
 }
 
-export function proxySbWebUpgrade(
-  req: http.IncomingMessage,
-  socket: Duplex,
-  head: Buffer
-): void {
+export function proxySbWebUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
   const { hostname, port } = getSbWebTarget()
   const { targetPath } = rewriteSbWebPath(req.url || '/ui/')
 
