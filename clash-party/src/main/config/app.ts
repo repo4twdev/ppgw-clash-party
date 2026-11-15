@@ -22,6 +22,14 @@ function ensureMcpToken(config: IAppConfig): void {
   if (!config.mcpToken?.trim()) config.mcpToken = randomBytes(32).toString('hex')
 }
 
+export function generateSubStoreToken(): string {
+  return randomBytes(24).toString('hex')
+}
+
+function ensureSubStoreToken(config: IAppConfig): void {
+  if (!config.subStoreToken?.trim()) config.subStoreToken = generateSubStoreToken()
+}
+
 export function getLegacyOperationMode(): unknown {
   return legacyOperationMode
 }
@@ -55,6 +63,7 @@ export async function getAppConfig(force = false): Promise<IAppConfig> {
       mergedConfig.maxLogFileSize = normalizeMaxLogFileSizeMB(mergedConfig.maxLogFileSize)
       mergedConfig.yamlMaxAliasCount = normalizeYamlMaxAliasCount(mergedConfig.yamlMaxAliasCount)
       ensureMcpToken(mergedConfig)
+      ensureSubStoreToken(mergedConfig)
       if (JSON.stringify(mergedConfig) !== JSON.stringify(parsedConfig)) {
         await atomicWriteFile(appConfigPath(), stringify(mergedConfig))
       }
@@ -93,6 +102,7 @@ async function writeAppConfig(
     nextConfig.maxLogFileSize = normalizeMaxLogFileSizeMB(nextConfig.maxLogFileSize)
     nextConfig.yamlMaxAliasCount = normalizeYamlMaxAliasCount(nextConfig.yamlMaxAliasCount)
     ensureMcpToken(nextConfig)
+    ensureSubStoreToken(nextConfig)
     try {
       await atomicWriteFile(appConfigPath(), stringify(nextConfig))
     } catch (error) {

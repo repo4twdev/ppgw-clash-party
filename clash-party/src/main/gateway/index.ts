@@ -85,6 +85,8 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
           await Promise.all(readiness)
         }
       }
+      const { syncSubStoreOutboundProxyIfNeeded } = await import('../resolve/subStore')
+      void syncSubStoreOutboundProxyIfNeeded()
     }
     return res
   }
@@ -96,6 +98,8 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
     if (res.ok && hasCoreProcess()) {
       await restartCore(true)
     }
+    const { syncSubStoreOutboundProxyIfNeeded } = await import('../resolve/subStore')
+    void syncSubStoreOutboundProxyIfNeeded()
     return res
   }
 

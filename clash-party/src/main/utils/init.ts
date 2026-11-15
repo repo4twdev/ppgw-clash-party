@@ -44,6 +44,9 @@ import {
   profilesDir,
   resourcesFilesDir,
   rulesDir,
+  subStoreDataDir,
+  subStoreDir,
+  subStoreFrontendDir,
   themesDir,
   localConfigPath
 } from './dirs'
@@ -112,7 +115,9 @@ async function initDirs(): Promise<void> {
     rulesDir(),
     mihomoWorkDir(),
     logDir(),
-    mihomoTestDir()
+    mihomoTestDir(),
+    subStoreDir(),
+    subStoreDataDir()
   ]
 
   await Promise.all(
@@ -275,6 +280,10 @@ async function initFiles(): Promise<void> {
     {
       name: 'Model.bin',
       targetDirs: [mihomoWorkDir(), mihomoTestDir()]
+    },
+    {
+      name: 'sub-store.bundle.js',
+      targetDirs: [subStoreDir()]
     }
   ]
 
@@ -283,6 +292,24 @@ async function initFiles(): Promise<void> {
   const results = await Promise.allSettled(
     files.map(({ name, targetDirs }) => copyFile(name, targetDirs))
   )
+
+  const frontendSourceDir = path.join(resourcesFilesDir(), 'sub-store-frontend')
+  const frontendSourceIndex = path.join(frontendSourceDir, 'index.html')
+  if (existsSync(frontendSourceIndex)) {
+    const frontendTargetDir = subStoreFrontendDir()
+    const frontendTargetIndex = path.join(frontendTargetDir, 'index.html')
+    const shouldSyncFrontend =
+      !existsSync(frontendTargetIndex) ||
+      (await isSourceNewer(frontendSourceIndex, frontendTargetIndex))
+    if (shouldSyncFrontend) {
+      try {
+        await rm(frontendTargetDir, { recursive: true, force: true })
+        await cp(frontendSourceDir, frontendTargetDir, { recursive: true, force: true })
+      } catch (error) {
+        await initLogger.warn('Failed to sync sub-store-frontend assets', error)
+      }
+    }
+  }
 
   for (let i = 0; i < results.length; i++) {
     const result = results[i]
@@ -322,13 +349,33 @@ async function cleanup(): Promise<void> {
   await Promise.all([...cacheCleanup, ...logCleanup])
 }
 
-// 迁移：从侧边栏移除已废弃的 substore，Docker 模式隐藏透明网关与网卡相关入口
+// 迁移：为旧实例在侧边栏 usage（用量）旁恢复/调整 substore 入口，Docker 模式隐藏透明网关与网卡相关入口
 async function migrateSiderOrder(): Promise<void> {
-  const { siderOrder = [], lastSelectedSiderCard } = await getAppConfig()
+  const {
+    siderOrder = [],
+    lastSelectedSiderCard,
+    subStoreSiderPlacedNextToUsage
+  } = await getAppConfig()
   const patch: Partial<IAppConfig> = {}
-  let nextSiderOrder = siderOrder
-  if (nextSiderOrder.includes('substore')) {
-    nextSiderOrder = nextSiderOrder.filter((item) => item !== 'substore')
+  let nextSiderOrder = [...siderOrder]
+  const insertAfterUsage = (list: string[]): void => {
+    const usageIdx = list.indexOf('usage')
+    if (usageIdx !== -1) {
+      list.splice(usageIdx + 1, 0, 'substore')
+    } else {
+      list.push('substore')
+    }
+  }
+  if (!nextSiderOrder.includes('substore')) {
+    insertAfterUsage(nextSiderOrder)
+    patch.subStoreSiderPlacedNextToUsage = true
+  } else if (!subStoreSiderPlacedNextToUsage) {
+    const profileIdx = nextSiderOrder.indexOf('profile')
+    if (profileIdx !== -1 && nextSiderOrder[profileIdx + 1] === 'substore') {
+      nextSiderOrder.splice(profileIdx + 1, 1)
+      insertAfterUsage(nextSiderOrder)
+    }
+    patch.subStoreSiderPlacedNextToUsage = true
   }
   if (process.env.PPGW_DOCKER === '1') {
     const dockerHidden = new Set(['gateway', 'sysnet', 'sbweb'])
@@ -339,10 +386,10 @@ async function migrateSiderOrder(): Promise<void> {
       patch.lastSelectedSiderCard = 'proxy'
     }
   }
-  if ((lastSelectedSiderCard as string | undefined) === 'substore' && !patch.lastSelectedSiderCard) {
-    patch.lastSelectedSiderCard = 'profile'
-  }
-  if (nextSiderOrder.length !== siderOrder.length) {
+  if (
+    nextSiderOrder.length !== siderOrder.length ||
+    nextSiderOrder.some((item, idx) => item !== siderOrder[idx])
+  ) {
     patch.siderOrder = nextSiderOrder
   }
   if (Object.keys(patch).length > 0) {

@@ -11,6 +11,7 @@ import { mainWindowLogger } from './utils/logger'
 import { atomicWriteFileSync } from './utils/safeFile'
 import { isHttpUrl } from './utils/url'
 import { broadcastWebEvent, hasWebEventSubscribers } from './webserver/eventBus'
+import { getActiveWebServerPort, KIOSK_INTERNAL_TOKEN } from './webserver'
 
 interface WindowState {
   width: number
@@ -138,6 +139,31 @@ function waitForInitialContent(window: BrowserWindow): Promise<void> {
 const MAIN_WINDOW_CRASH_WINDOW = 60 * 1000
 const MAIN_WINDOW_MAX_CRASH_RECOVERIES = 3
 let mainWindowCrashTimestamps: number[] = []
+let kioskLoopbackAuthRegistered = false
+
+function ensureKioskLoopbackAuthHeader(window: BrowserWindow): void {
+  if (kioskLoopbackAuthRegistered) return
+  const webRequest = window.webContents?.session?.webRequest
+  if (!webRequest?.onBeforeSendHeaders) return
+  kioskLoopbackAuthRegistered = true
+  webRequest.onBeforeSendHeaders(
+    { urls: ['http://127.0.0.1/*', 'http://localhost/*'] },
+    (details, callback) => {
+      try {
+        if (mainWindow && !mainWindow.isDestroyed() && details.webContentsId === mainWindow.webContents.id) {
+          const u = new URL(details.url)
+          const reqPort = u.port ? Number(u.port) : 80
+          if (reqPort === getActiveWebServerPort()) {
+            details.requestHeaders['x-ppgw-kiosk-token'] = KIOSK_INTERNAL_TOKEN
+          }
+        }
+      } catch {
+        // ignore malformed URL
+      }
+      callback({ requestHeaders: details.requestHeaders })
+    }
+  )
+}
 type AutoQuitWithoutCoreMode = NonNullable<IAppConfig['autoQuitWithoutCoreMode']>
 
 export async function createWindow(): Promise<void> {
@@ -226,6 +252,7 @@ async function createWindowInternal(): Promise<void> {
   }
 
   setupWindowEvents(mainWindow)
+  ensureKioskLoopbackAuthHeader(mainWindow)
 
   if (is.dev) {
     mainWindow.webContents.openDevTools()

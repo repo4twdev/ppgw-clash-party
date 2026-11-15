@@ -89,11 +89,19 @@ const EditInfoModal: React.FC<Props> = (props) => {
   const { t } = useTranslation()
   useEffect(() => {
     const url = values.url?.trim()
-    if (!isImportMode || values.type !== 'remote' || !url || !/^https?:\/\//i.test(url)) return
+    const isSubStorePath = Boolean(values.substore && url?.startsWith('/'))
+    if (
+      !isImportMode ||
+      values.type !== 'remote' ||
+      !url ||
+      (!isSubStorePath && !/^https?:\/\//i.test(url))
+    )
+      return
     let active = true
     const timer = setTimeout(() => {
       getProfileImportInfo({
         url,
+        substore: values.substore,
         useProxy: values.useProxy,
         userAgent: values.userAgent,
         authToken: values.authToken,
@@ -137,7 +145,8 @@ const EditInfoModal: React.FC<Props> = (props) => {
     values.userAgent,
     values.authToken,
     values.allowFixedInterval,
-    values.updateTimeout
+    values.updateTimeout,
+    values.substore
   ])
   useEffect(() => {
     if (isImportMode) return

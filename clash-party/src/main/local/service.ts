@@ -199,8 +199,18 @@ function extractProxies(value: unknown): Record<string, unknown>[] {
 }
 
 async function fetchSubscriptionProxies(url: string): Promise<Record<string, unknown>[]> {
-  if (!/^https?:$/i.test(new URL(url).protocol)) throw new Error('订阅地址必须使用 http(s)')
-  const response = await axios.get<string>(url, { responseType: 'text', timeout: 30000 })
+  let effectiveUrl = url
+  if (
+    effectiveUrl.startsWith('/download/') ||
+    effectiveUrl.startsWith('/api/file/') ||
+    effectiveUrl.startsWith('/share/') ||
+    effectiveUrl.includes('/sub-store-api/')
+  ) {
+    const { resolveSubStoreProfileUrl } = await import('../resolve/subStore')
+    effectiveUrl = (await resolveSubStoreProfileUrl(effectiveUrl, true)) || effectiveUrl
+  }
+  if (!/^https?:$/i.test(new URL(effectiveUrl).protocol)) throw new Error('订阅地址必须使用 http(s)')
+  const response = await axios.get<string>(effectiveUrl, { responseType: 'text', timeout: 30000 })
   const { yamlMaxAliasCount } = await getAppConfig()
   const proxies = extractProxies(parse(response.data, { maxAliasCount: yamlMaxAliasCount }))
   if (proxies.length === 0) throw new Error('订阅中没有找到 proxies 节点')

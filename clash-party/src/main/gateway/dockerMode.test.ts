@@ -313,6 +313,18 @@ describe('Docker Proxy Edition backend behavior', () => {
       writeFileSync(path.join(state.dataDir, 'config.yaml'), 'mode: docker\n', 'utf-8')
       mkdirSync(path.join(state.dataDir, 'profiles'), { recursive: true })
       writeFileSync(path.join(state.dataDir, 'profiles', 'sub.yaml'), 'proxies: []\n', 'utf-8')
+      mkdirSync(path.join(state.dataDir, 'sub-store-data'), { recursive: true })
+      writeFileSync(
+        path.join(state.dataDir, 'sub-store-data', 'sub-store.json'),
+        '{"subs":[{"name":"MySub"}]}\n',
+        'utf-8'
+      )
+      mkdirSync(path.join(state.dataDir, 'substore'), { recursive: true })
+      writeFileSync(
+        path.join(state.dataDir, 'substore', 'sub-store.bundle.js'),
+        '// transient bundle\n',
+        'utf-8'
+      )
       mkdirSync(path.join(state.dataDir, 'work'), { recursive: true })
       writeFileSync(path.join(state.dataDir, 'work', 'config.yaml'), 'transient: true\n', 'utf-8')
       mkdirSync(path.join(state.dataDir, 'cache'), { recursive: true })
@@ -337,6 +349,10 @@ describe('Docker Proxy Edition backend behavior', () => {
       expect(readFileSync(path.join(state.dataDir, 'profiles', 'sub.yaml'), 'utf-8')).toBe(
         'proxies: []\n'
       )
+      expect(
+        readFileSync(path.join(state.dataDir, 'sub-store-data', 'sub-store.json'), 'utf-8')
+      ).toBe('{"subs":[{"name":"MySub"}]}\n')
+      expect(existsSync(path.join(state.dataDir, 'substore', 'sub-store.bundle.js'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'work', 'config.yaml'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'cache', 'blob'))).toBe(false)
 
@@ -349,6 +365,7 @@ describe('Docker Proxy Edition backend behavior', () => {
       expect(resetRes.ok).toBe(true)
       expect(existsSync(path.join(state.dataDir, 'config.yaml'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'profiles', 'sub.yaml'))).toBe(false)
+      expect(existsSync(path.join(state.dataDir, 'sub-store-data', 'sub-store.json'))).toBe(false)
       expect(mocks.initBasic).toHaveBeenCalledWith(true)
       const reseededCfg = await agentGetGatewayConfig()
       expect(verifyPassword('reset-new-password', reseededCfg.clash_web_password_hash)).toBe(true)

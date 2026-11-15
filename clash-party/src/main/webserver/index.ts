@@ -37,6 +37,15 @@ import {
   setElectronPtyEventSink
 } from './ptyServer'
 import { checkSbWebHealth, proxySbWebHttp, proxySbWebUpgrade } from './sbWebProxy'
+import {
+  checkSubStoreWebHealth,
+  createSubStoreAdminApiMiddleware,
+  createSubStoreFrontendMiddleware,
+  createSubStorePublicLanMiddleware,
+  createSubStoreRootAssetFallbackMiddleware,
+  invalidateSubStoreAclCache,
+  isConstantTimeTokenMatch
+} from './subStoreProxy'
 
 export { ptyClose, ptyStart, ptyWrite, setElectronPtyEventSink }
 
@@ -49,6 +58,7 @@ let cachedAdminCidrAt = 0
 
 export function invalidateWebAclCache(): void {
   cachedAdminCidrAt = 0
+  invalidateSubStoreAclCache()
 }
 
 async function getAdminCidrCached(): Promise<string> {
@@ -127,6 +137,9 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
 
   const app = express()
   app.disable('x-powered-by')
+
+  // 0. Public LAN Sub-Store subscription export guard (enforces subStoreAllowLan + constant-time token + proxy_cidr)
+  app.use(createSubStorePublicLanMiddleware())
 
   // 1. admin_cidr ACL guard across all HTTP routes
   app.use(async (req: Request, res: Response, next: NextFunction) => {
@@ -277,17 +290,45 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
     )
   }
 
+  // 4b. Sub-Store Frontend & Backend reverse proxy (works across Kiosk, Web & Docker)
+  app.get('/api/substore/health', requireAuth, async (_req: Request, res: Response) => {
+    const health = await checkSubStoreWebHealth()
+    res.json(health)
+  })
+
+  app.use('/sub-store-frontend', (req: Request, res: Response, next: NextFunction) => {
+    if (
+      req.method === 'GET' &&
+      typeof req.query.kioskToken === 'string' &&
+      isConstantTimeTokenMatch(req.query.kioskToken, KIOSK_INTERNAL_TOKEN)
+    ) {
+      const sessionToken = createSession()
+      res.setHeader('Set-Cookie', buildSessionSetCookie(sessionToken))
+      const u = new URL(req.originalUrl || '/sub-store-frontend/', 'http://localhost')
+      u.searchParams.delete('kioskToken')
+      const cleanSearch = u.searchParams.toString()
+      const cleanPath = u.pathname === '/sub-store-frontend' ? '/sub-store-frontend/' : u.pathname
+      res.redirect(302, `${cleanPath}${cleanSearch ? `?${cleanSearch}` : ''}`)
+      return
+    }
+    next()
+  })
+  app.use('/sub-store-frontend', requireAuth, createSubStoreFrontendMiddleware())
+  app.use('/sub-store-api', requireAuth, createSubStoreAdminApiMiddleware())
+
   // 5. Built React renderer static assets + SPA fallback
-  if (existsSync(rendererDir)) {
-    app.use(express.static(rendererDir))
+  const resolvedRendererRoot = path.resolve(rendererDir)
+  if (existsSync(resolvedRendererRoot)) {
+    app.use(express.static(resolvedRendererRoot))
+    app.use(createSubStoreRootAssetFallbackMiddleware())
     app.use((req: Request, res: Response, next: NextFunction) => {
       if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path.startsWith('/ws/')) {
         next()
         return
       }
-      const indexHtml = path.join(rendererDir, 'index.html')
+      const indexHtml = path.join(resolvedRendererRoot, 'index.html')
       if (existsSync(indexHtml)) {
-        res.sendFile(indexHtml)
+        res.sendFile('index.html', { root: resolvedRendererRoot })
       } else {
         next()
       }

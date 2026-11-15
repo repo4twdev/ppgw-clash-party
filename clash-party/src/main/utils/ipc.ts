@@ -178,6 +178,17 @@ import {
   ptyWrite,
   setElectronPtyEventSink
 } from '../webserver'
+import {
+  downloadSubStore,
+  getSubStoreStatus,
+  resetSubStoreToken,
+  restartSubStoreServer,
+  startSubStoreServer,
+  stopSubStoreServer,
+  subStoreCollections,
+  subStoreFiles,
+  subStoreSubs
+} from '../resolve/subStore'
 import { getImageDataURL } from './image'
 import { get as httpGet } from './chromeRequest'
 import { getAppInfo } from './app-info'
@@ -442,6 +453,16 @@ const asyncHandlers: Record<string, AsyncFn> = {
   changeLanguage,
   setTitleBarOverlay,
   registerShortcut,
+  // Sub-Store
+  startSubStoreServer,
+  stopSubStoreServer,
+  restartSubStoreServer,
+  downloadSubStore,
+  getSubStoreStatus,
+  resetSubStoreToken,
+  subStoreSubs,
+  subStoreCollections,
+  subStoreFiles,
   // PPGW Gateway & Appliance
   gatewayGetStatus,
   gatewayGetConfig,

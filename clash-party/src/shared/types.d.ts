@@ -10,6 +10,7 @@ type SiderCardKey =
   | 'sysproxy'
   | 'tun'
   | 'profile'
+  | 'substore'
   | 'proxy'
   | 'rule'
   | 'resource'
@@ -285,7 +286,43 @@ interface ISmartModelStatus {
   modified?: number
 }
 
+interface ISubStoreSub {
+  name: string
+  displayName?: string
+  'display-name'?: string
+  icon?: string
+  url?: string
+  subUserinfo?: string
+  subscriptions?: string[]
+  tag?: string[]
+  type?: string
+  source?: string
+  [key: string]: unknown
+}
+
+interface ISubStoreStatus {
+  enabled: boolean
+  running: boolean
+  backendPort: number | null
+  useCustomBackend: boolean
+  customBackendUrl: string
+  allowLan: boolean
+  useProxy: boolean
+  token: string
+  activeLanIp: string
+}
+
 interface IAppConfig {
+  useSubStore?: boolean
+  subStoreAllowLan?: boolean
+  subStoreToken?: string
+  useCustomSubStore?: boolean
+  customSubStoreUrl?: string
+  useProxyInSubStore?: boolean
+  subStoreBackendSyncCron?: string
+  subStoreBackendDownloadCron?: string
+  subStoreBackendUploadCron?: string
+  subStoreSiderPlacedNextToUsage?: boolean
   mcpEnabled?: boolean
   mcpPort?: number
   mcpToken?: string
@@ -329,6 +366,7 @@ interface IAppConfig {
   mihomoCoreCardStatus?: CardStatus
   overrideCardStatus?: CardStatus
   profileCardStatus?: CardStatus
+  substoreCardStatus?: CardStatus
   proxyCardStatus?: CardStatus
   networkCardStatus?: CardStatus
   resourceCardStatus?: CardStatus
@@ -626,6 +664,7 @@ interface IProfileItem {
   ageSecretKey?: string
   updateTimeout?: number
   pluginId?: string
+  substore?: boolean
 }
 
 interface IPluginProvider {

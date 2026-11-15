@@ -72,6 +72,10 @@ impl AgentEnv {
         self.resolve_path("/var/lib/clash-party")
     }
 
+    pub fn clash_party_user_data_dir(&self) -> PathBuf {
+        self.resolve_path("/var/lib/ppgw/.config/mihomo-party")
+    }
+
     pub fn reload_marker_path(&self) -> PathBuf {
         if self.root_dir == Path::new("/") {
             PathBuf::from("/tmp/ppgw_reload.ts")
@@ -491,7 +495,8 @@ impl AgentEnv {
         })
     }
 
-    /// Exports `/etc/ppgw` and `/var/lib/clash-party` into an in-memory `.tar.gz` byte buffer.
+    /// Exports `/etc/ppgw`, `/var/lib/clash-party`, and `/var/lib/ppgw/.config/mihomo-party`
+    /// (including `sub-store-data`, excluding transient caches) into an in-memory `.tar.gz` byte buffer.
     pub fn export_backup(&self) -> Result<Vec<u8>, String> {
         self.ensure_dirs().map_err(|e| e.to_string())?;
         let mut buf = Vec::new();
@@ -509,6 +514,34 @@ impl AgentEnv {
                 tar.append_dir_all("var/lib/clash-party", &cp)
                     .map_err(|e| format!("archive var/lib/clash-party: {e}"))?;
             }
+            let user_data = self.clash_party_user_data_dir();
+            if user_data.is_dir() {
+                let entries = fs::read_dir(&user_data)
+                    .map_err(|e| format!("read {}: {e}", user_data.display()))?;
+                for ent in entries {
+                    let ent = ent.map_err(|e| format!("dir entry: {e}"))?;
+                    let name = ent.file_name();
+                    let name_str = name.to_string_lossy();
+                    if is_transient_user_data_entry(&name_str) {
+                        continue;
+                    }
+                    let src_path = ent.path();
+                    let ft = ent
+                        .file_type()
+                        .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let tar_rel = format!("var/lib/ppgw/.config/mihomo-party/{name_str}");
+                    if ft.is_dir() {
+                        tar.append_dir_all(&tar_rel, &src_path)
+                            .map_err(|e| format!("archive {tar_rel}: {e}"))?;
+                    } else if ft.is_file() {
+                        tar.append_path_with_name(&src_path, &tar_rel)
+                            .map_err(|e| format!("archive {tar_rel}: {e}"))?;
+                    }
+                }
+            }
             let enc = tar.into_inner().map_err(|e| format!("finish tar: {e}"))?;
             enc.finish().map_err(|e| format!("finish gzip: {e}"))?;
         }
@@ -520,12 +553,16 @@ impl AgentEnv {
         self.ensure_dirs().map_err(|e| e.to_string())?;
         let dec = GzDecoder::new(archive_bytes);
         let mut archive = tar::Archive::new(dec);
+        let mut restored_user_data = false;
 
         let entries = archive
             .entries()
             .map_err(|e| format!("invalid backup tar.gz: {e}"))?;
         for entry_res in entries {
             let mut entry = entry_res.map_err(|e| format!("corrupt tar entry: {e}"))?;
+            if entry.header().entry_type().is_symlink() || entry.header().entry_type().is_hard_link() {
+                continue;
+            }
             let rel_path = entry
                 .path()
                 .map_err(|e| format!("invalid entry path: {e}"))?
@@ -539,16 +576,54 @@ impl AgentEnv {
                 return Err(format!("unsafe path in backup archive: {}", rel_path.display()));
             }
             let rel_str = rel_path.to_string_lossy();
-            if !rel_str.starts_with("etc/ppgw") && !rel_str.starts_with("var/lib/clash-party") {
+            let mapped_rel: Option<String> = if rel_str == "etc/ppgw"
+                || rel_str.starts_with("etc/ppgw/")
+                || rel_str == "var/lib/clash-party"
+                || rel_str.starts_with("var/lib/clash-party/")
+            {
+                Some(rel_str.into_owned())
+            } else if let Some(rest) = rel_str.strip_prefix("var/lib/ppgw/.config/mihomo-party/") {
+                let top = rest.split('/').next().unwrap_or("");
+                if top.is_empty() || is_transient_user_data_entry(top) {
+                    None
+                } else {
+                    restored_user_data = true;
+                    Some(rel_str.into_owned())
+                }
+            } else if rel_str == "data/auth/gateway.json" {
+                Some("etc/ppgw/gateway.json".into())
+            } else if let Some(rest) = rel_str.strip_prefix("data/") {
+                let top = rest.split('/').next().unwrap_or("");
+                if top.is_empty() || is_transient_user_data_entry(top) {
+                    None
+                } else {
+                    restored_user_data = true;
+                    Some(format!("var/lib/ppgw/.config/mihomo-party/{rest}"))
+                }
+            } else {
+                None
+            };
+
+            let Some(target_rel) = mapped_rel else {
                 continue;
-            }
-            let dest = self.resolve_path(&format!("/{rel_str}"));
+            };
+            let dest = self.resolve_path(&format!("/{target_rel}"));
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             entry
                 .unpack(&dest)
                 .map_err(|e| format!("unpack {}: {e}", dest.display()))?;
+        }
+
+        if restored_user_data && !self.dry_run {
+            let user_dir = self.clash_party_user_data_dir();
+            if user_dir.exists() {
+                let _ = Command::new("chown")
+                    .args(["-R", "ppgw:mihomo"])
+                    .arg(&user_dir)
+                    .status();
+            }
         }
 
         // Re-apply restored gateway config
@@ -917,6 +992,13 @@ fn stop_process_by_comm(target_comm: &str) {
     }
 }
 
+fn is_transient_user_data_entry(name: &str) -> bool {
+    matches!(
+        name,
+        "work" | "test" | "cache" | "logs" | "substore" | ".factory-reset" | "auth"
+    )
+}
+
 fn probe_services(env: &AgentEnv) -> ServiceStates {
     let sniffbox_running = proc_exists(&["sniffbox"]);
     let mihomo_running = proc_exists(&["mihomo-smart", "mihomo", "mihomo-alpha", "clash", "clash-meta"]);
@@ -1266,5 +1348,47 @@ mod tests {
         let rb_res = env.reboot().unwrap();
         assert!(rb_res.ok);
         assert_eq!(rb_res.reload_type, "reboot");
+    }
+
+    #[test]
+    fn substore_and_user_data_backup_roundtrip_excludes_transient_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = AgentEnv {
+            root_dir: tmp.path().to_path_buf(),
+            dry_run: true,
+        };
+        env.apply_gateway(GatewayConfig::default()).unwrap();
+
+        let user_data = env.clash_party_user_data_dir();
+        let substore_data = user_data.join("sub-store-data");
+        let substore_runtime = user_data.join("substore");
+        let cache_dir = user_data.join("cache");
+        fs::create_dir_all(&substore_data).unwrap();
+        fs::create_dir_all(&substore_runtime).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        fs::write(user_data.join("config.yaml"), "useSubStore: true\nsubStoreToken: abc123\n").unwrap();
+        fs::write(
+            substore_data.join("sub-store.json"),
+            r#"{"subs":[{"name":"airport-a","url":"https://example.com/sub"}]}"#,
+        )
+        .unwrap();
+        fs::write(substore_runtime.join("sub-store.bundle.js"), "// transient bundle").unwrap();
+        fs::write(cache_dir.join("CacheData"), "transient").unwrap();
+
+        let archive = env.export_backup().expect("export backup");
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let env2 = AgentEnv {
+            root_dir: tmp2.path().to_path_buf(),
+            dry_run: true,
+        };
+        env2.import_backup(&archive).expect("import backup");
+
+        let restored_user = env2.clash_party_user_data_dir();
+        assert!(restored_user.join("config.yaml").is_file());
+        assert!(restored_user.join("sub-store-data/sub-store.json").is_file());
+        assert!(!restored_user.join("substore/sub-store.bundle.js").exists());
+        assert!(!restored_user.join("cache/CacheData").exists());
     }
 }

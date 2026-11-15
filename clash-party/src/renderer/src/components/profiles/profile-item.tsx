@@ -19,10 +19,13 @@ import { CSS } from '@dnd-kit/utilities'
 import {
   exportLocalConfig,
   getProfileStr,
+  getSubStoreStatus,
+  getWebServerPort,
   openFile,
   setProfileStr,
   updatePluginProfile
 } from '@renderer/utils/ipc'
+import { isBrowserMode } from '@renderer/utils/webIpc'
 import { showError } from '@renderer/utils/error-display'
 import { toast } from '@renderer/components/base/toast'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
@@ -72,6 +75,7 @@ const ProfileItem: React.FC<Props> = (props) => {
   const [openFileEditor, setOpenFileEditor] = useState(false)
   const [openTunnelsEditor, setOpenTunnelsEditor] = useState(false)
   const [openQrCode, setOpenQrCode] = useState(false)
+  const [resolvedQrUrl, setResolvedQrUrl] = useState('')
   const [openLocalNodes, setOpenLocalNodes] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [dropdownOpen, setDropdownOpen] = useState(false)
@@ -203,6 +207,35 @@ const ProfileItem: React.FC<Props> = (props) => {
       }
 
       case 'show-qrcode': {
+        let nextUrl = info.url || ''
+        if (nextUrl && (info.substore || nextUrl.startsWith('/'))) {
+          try {
+            const [st, port] = await Promise.all([
+              getSubStoreStatus().catch(() => null),
+              isBrowserMode ? Promise.resolve(80) : getWebServerPort().catch(() => 80)
+            ])
+            const rel = nextUrl.startsWith('/')
+              ? nextUrl
+              : nextUrl.match(/(\/(?:download|api\/file|share)\/.*)$/)?.[1]
+            if (rel && st) {
+              const withTarget =
+                rel.startsWith('/download/') && !rel.includes('target=')
+                  ? `${rel}${rel.includes('?') ? '&' : '?'}target=ClashMeta`
+                  : rel
+              if (st.useCustomBackend && st.customBackendUrl) {
+                nextUrl = `${st.customBackendUrl.trim().replace(/\/+$/, '')}${withTarget}`
+              } else if (st.token) {
+                const origin = isBrowserMode
+                  ? window.location.origin
+                  : `http://${(st.activeLanIp || '127.0.0.1').split('/')[0].trim()}${port === 80 ? '' : `:${port}`}`
+                nextUrl = `${origin}/sub-store-api/${st.token}${withTarget}`
+              }
+            }
+          } catch {
+            // fallback to raw url
+          }
+        }
+        setResolvedQrUrl(nextUrl)
         setOpenQrCode(true)
         break
       }
@@ -278,7 +311,11 @@ const ProfileItem: React.FC<Props> = (props) => {
         <EditTunnelsModal id={info.id} onClose={() => setOpenTunnelsEditor(false)} />
       )}
       {openQrCode && info.url && (
-        <QrCodeModal title={info.name} url={info.url} onClose={() => setOpenQrCode(false)} />
+        <QrCodeModal
+          title={info.name}
+          url={resolvedQrUrl || info.url}
+          onClose={() => setOpenQrCode(false)}
+        />
       )}
       {openInfoEditor && (
         <EditInfoModal

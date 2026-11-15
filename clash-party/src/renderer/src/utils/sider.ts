@@ -18,6 +18,7 @@ export const SIDER_CARD_ROUTES: Record<SiderCardKey, string> = {
   sysproxy: '/sysproxy',
   tun: '/tun',
   profile: '/profiles',
+  substore: '/substore',
   proxy: '/proxies',
   rule: '/rules',
   resource: '/resources',

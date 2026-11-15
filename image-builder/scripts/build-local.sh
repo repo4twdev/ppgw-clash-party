@@ -263,6 +263,8 @@ if [[ "${EDITION}" == "web" ]]; then
   if [[ "${FORCE_REBUILD}" -eq 0 \
     && -x "${REPO_ROOT}/clash-party/dist/linux-web/node" \
     && -f "${REPO_ROOT}/clash-party/dist/linux-web/out/main/headless-server.cjs" \
+    && -f "${REPO_ROOT}/clash-party/dist/linux-web/resources/files/sub-store.bundle.js" \
+    && -f "${REPO_ROOT}/clash-party/dist/linux-web/resources/files/sub-store-frontend/index.html" \
     && -f "${STAMP_DIR}/clash-web-${ARCH}.sha256" \
     && "$(cat "${STAMP_DIR}/clash-web-${ARCH}.sha256")" == "${CLASH_HASH}" ]]; then
     echo "==> [Clash Party Web] Unchanged (${CLASH_HASH:0:12}), skipping pure-Node Web bundle."
@@ -296,6 +298,8 @@ if [[ "${EDITION}" == "web" ]]; then
 
         if [[ ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
           node scripts/prepare.mjs "--${NPM_ARCH}"
+        elif [[ ! -f extra/files/sub-store.bundle.js || ! -f extra/files/sub-store-frontend/index.html ]]; then
+          node scripts/prepare.mjs --substore-only "--${NPM_ARCH}"
         fi
 
         if [[ "${FAST_MODE}" != "1" ]]; then
@@ -324,6 +328,8 @@ if [[ "${EDITION}" == "web" ]]; then
 else
   if [[ "${FORCE_REBUILD}" -eq 0 \
     && -x "${REPO_ROOT}/clash-party/dist/linux-unpacked/mihomo-party" \
+    && -f "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/files/sub-store.bundle.js" \
+    && -f "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/files/sub-store-frontend/index.html" \
     && -f "${STAMP_DIR}/clash-${ARCH}.sha256" \
     && "$(cat "${STAMP_DIR}/clash-${ARCH}.sha256")" == "${CLASH_HASH}" ]]; then
     echo "==> [Clash Party Kiosk] Unchanged (${CLASH_HASH:0:12}), skipping Electron bundle."
@@ -360,6 +366,8 @@ else
 
         if [[ ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
           node scripts/prepare.mjs "--${NPM_ARCH}"
+        elif [[ ! -f extra/files/sub-store.bundle.js || ! -f extra/files/sub-store-frontend/index.html ]]; then
+          node scripts/prepare.mjs --substore-only "--${NPM_ARCH}"
         fi
 
         if [[ "${FAST_MODE}" != "1" ]]; then

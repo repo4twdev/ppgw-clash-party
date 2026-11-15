@@ -7,6 +7,17 @@ export interface LocalProfileSnapshot {
   config: IMihomoConfig
 }
 
+function looksLikeSubStoreUrl(url: string | undefined): boolean {
+  if (!url) return false
+  const trimmed = url.trim()
+  return (
+    trimmed.startsWith('/download/') ||
+    trimmed.startsWith('/api/file/') ||
+    trimmed.startsWith('/share/') ||
+    trimmed.includes('/sub-store-api/')
+  )
+}
+
 // Resolve linked subscriptions at compile time; profile files remain the only node store.
 export async function resolveLocalDraft(
   draft: LocalDraft,
@@ -18,7 +29,13 @@ export async function resolveLocalDraft(
   const sources: LocalSource[] = []
   for (const source of draft.sources) {
     if (!source.profileId) {
-      sources.push(source)
+      if (looksLikeSubStoreUrl(source.url)) {
+        const { resolveSubStoreProfileUrl } = await import('../resolve/subStore')
+        const nextUrl = (await resolveSubStoreProfileUrl(source.url, true)) || source.url
+        sources.push({ ...source, url: nextUrl })
+      } else {
+        sources.push(source)
+      }
       continue
     }
     const item =
@@ -47,10 +64,15 @@ export async function resolveLocalDraft(
       }
     }
     const minutes = Number(item.interval)
+    let resolvedUrl = item.url
+    if (resolvedUrl && (item.substore || looksLikeSubStoreUrl(resolvedUrl))) {
+      const { resolveSubStoreProfileUrl } = await import('../resolve/subStore')
+      resolvedUrl = (await resolveSubStoreProfileUrl(resolvedUrl, true)) || resolvedUrl
+    }
     sources.push({
       ...source,
       mode,
-      url: item.url,
+      url: resolvedUrl,
       interval:
         item.autoUpdate === false
           ? 0
@@ -65,7 +87,48 @@ export async function resolveLocalDraft(
       proxies
     })
   }
-  return { ...draft, sources }
+
+  let modules = draft.modules
+  try {
+    const rawProviders = draft.modules?.['proxy-providers']
+    if (rawProviders) {
+      const parsedProviders = parse(rawProviders)
+      if (parsedProviders && typeof parsedProviders === 'object' && !Array.isArray(parsedProviders)) {
+        let mutated = false
+        const nextProviders: Record<string, unknown> = {
+          ...(parsedProviders as Record<string, unknown>)
+        }
+        for (const [providerName, providerVal] of Object.entries(nextProviders)) {
+          if (
+            providerVal &&
+            typeof providerVal === 'object' &&
+            !Array.isArray(providerVal) &&
+            typeof (providerVal as Record<string, unknown>).url === 'string' &&
+            looksLikeSubStoreUrl((providerVal as Record<string, unknown>).url as string)
+          ) {
+            const { resolveSubStoreProfileUrl } = await import('../resolve/subStore')
+            const currentUrl = (providerVal as Record<string, unknown>).url as string
+            const resolvedProviderUrl =
+              (await resolveSubStoreProfileUrl(currentUrl, true)) || currentUrl
+            if (resolvedProviderUrl !== currentUrl) {
+              nextProviders[providerName] = {
+                ...(providerVal as Record<string, unknown>),
+                url: resolvedProviderUrl
+              }
+              mutated = true
+            }
+          }
+        }
+        if (mutated) {
+          modules = { ...draft.modules, 'proxy-providers': stringify(nextProviders) }
+        }
+      }
+    }
+  } catch {
+    // Keep original modules if manual proxy-providers YAML has syntax errors (compiler surfaces them)
+  }
+
+  return { ...draft, sources, modules }
 }
 
 export function replaceLocalSource(

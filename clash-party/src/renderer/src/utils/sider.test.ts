@@ -2,7 +2,8 @@ import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { describe, expect, it } from 'vitest'
-import { getSiderCardClassName } from './sider'
+import { DEFAULT_SIDER_ORDER } from '../../../shared/appConfig'
+import { getSiderCardClassName, mergeSiderOrder } from './sider'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const siderDir = path.resolve(__dirname, '../components/sider')
@@ -46,5 +47,15 @@ describe('sider hover highlight & class helpers', () => {
     expect(css).toContain(".sider-header-btn:not([data-active='true'])[data-hover='true']")
     expect(css).toMatch(/color-mix\(\s*in srgb,\s*hsl\(var\(--heroui-primary\)\)/)
     expect(css).toContain('background-color 140ms ease')
+  })
+
+  it('places substore directly after usage in DEFAULT_SIDER_ORDER and mergeSiderOrder', () => {
+    const usageIdx = DEFAULT_SIDER_ORDER.indexOf('usage')
+    const substoreIdx = DEFAULT_SIDER_ORDER.indexOf('substore')
+    expect(usageIdx).toBeGreaterThanOrEqual(0)
+    expect(substoreIdx).toBe(usageIdx + 1)
+
+    const merged = mergeSiderOrder([])
+    expect(merged.indexOf('substore')).toBe(merged.indexOf('usage') + 1)
   })
 })

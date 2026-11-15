@@ -1,23 +1,23 @@
-import { readFile } from 'fs/promises'
 import { existsSync } from 'fs'
-import { controledMihomoConfigPath } from '../utils/dirs'
-import { parse, stringify } from '../utils/yaml'
-import { generateProfile } from '../core/factory'
-import { patchMihomoConfig, startMihomoLogs } from '../core/mihomoApi'
-import { defaultControledMihomoConfig } from '../utils/template'
-import { deepMerge } from '../utils/merge'
-import { createLogger } from '../utils/logger'
-import { atomicWriteFile, WriteQueue } from '../utils/safeFile'
+import { readFile } from 'fs/promises'
+import { BrowserWindow } from 'electron'
 import { DEFAULT_CONTROL_DNS, DEFAULT_CONTROL_SNIFF } from '../../shared/appConfig'
 import {
   isLocalProfile,
   LOCAL_GENERAL_CONFIG_KEYS,
   LOCAL_SHARED_CONFIG_KEYS
 } from '../../shared/local-config'
+import { generateProfile } from '../core/factory'
+import { patchMihomoConfig, startMihomoLogs } from '../core/mihomoApi'
 import type { LocalSharedConfig } from '../local/compiler'
-import { BrowserWindow } from 'electron'
-import { getAppConfig, patchAppConfig } from './app'
+import { controledMihomoConfigPath } from '../utils/dirs'
+import { createLogger } from '../utils/logger'
+import { deepMerge } from '../utils/merge'
+import { atomicWriteFile, WriteQueue } from '../utils/safeFile'
+import { defaultControledMihomoConfig } from '../utils/template'
+import { parse, stringify } from '../utils/yaml'
 import { broadcastWebEvent } from '../webserver/eventBus'
+import { getAppConfig, patchAppConfig } from './app'
 
 async function isLocalProfileActive(): Promise<boolean> {
   const { getProfileConfig, getProfileItem } = await import('./profile')
@@ -108,6 +108,10 @@ export async function patchControledMihomoConfig(patch: Partial<IMihomoConfig>):
       const { patchLocalModules } = await import('../local/service')
       await patchLocalModules(patch)
       if (patch['log-level']) await startMihomoLogs()
+      if ('mixed-port' in patch || 'port' in patch || 'socks-port' in patch) {
+        const { syncSubStoreOutboundProxyIfNeeded } = await import('../resolve/subStore')
+        void syncSubStoreOutboundProxyIfNeeded()
+      }
       broadcastWebEvent('controledMihomoConfigUpdated')
       return
     }
@@ -206,6 +210,15 @@ export async function patchControledMihomoConfig(patch: Partial<IMihomoConfig>):
       window.webContents.send('controledMihomoConfigUpdated')
     }
     broadcastWebEvent('controledMihomoConfigUpdated')
+
+    if ('mixed-port' in nextPatch || 'port' in nextPatch || 'socks-port' in nextPatch) {
+      try {
+        const { syncSubStoreOutboundProxyIfNeeded } = await import('../resolve/subStore')
+        void syncSubStoreOutboundProxyIfNeeded()
+      } catch {
+        // ignore
+      }
+    }
 
     try {
       const { scheduleRuntimeConfigUpload } = await import('../resolve/gistApi')

@@ -226,6 +226,31 @@ export function coreLogPath(): string {
   return path.join(logDir(), `${name}.log`)
 }
 
+export function subStoreDir(): string {
+  return path.join(dataDir(), 'substore')
+}
+
+export function subStoreBundlePath(): string {
+  return path.join(subStoreDir(), 'sub-store.bundle.js')
+}
+
+export function subStoreFrontendDir(): string {
+  return path.join(subStoreDir(), 'frontend')
+}
+
+export function subStoreDataDir(): string {
+  return path.join(dataDir(), 'sub-store-data')
+}
+
+export function subStoreLogPath(): string {
+  const date = new Date()
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  const name = `sub-store-${year}-${month}-${day}`
+  return path.join(logDir(), `${name}.log`)
+}
+
 export function rulesDir(): string {
   return path.join(dataDir(), 'rules')
 }

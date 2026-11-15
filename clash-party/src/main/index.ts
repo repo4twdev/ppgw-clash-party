@@ -46,6 +46,13 @@ import { configureAppPaths } from './utils/dirs'
 import { setTrafficUsageEnabled } from './traffic/recorder'
 import { stopMcpServer, syncMcpServer } from './mcp'
 import { startWebServer, stopWebServer } from './webserver'
+import {
+  startSubStoreCron,
+  startSubStoreServer,
+  stopSubStoreCron,
+  stopSubStoreServer,
+  syncSubStoreWithConfig
+} from './resolve/subStore'
 
 async function getWindowsPowerShellMajorVersion(): Promise<number | null> {
   // 仅 PS 3.0+ 写入 \3\ 键（\1\ 键恒为 2.0，不可用）。
@@ -96,6 +103,9 @@ subscribeAppConfig((config) => {
   setTrafficUsageEnabled(config.enableTrafficLogger === true)
   if (app.isReady()) {
     void syncMcpServer(config).catch((error) => mainLogger.warn('Failed to sync MCP server', error))
+    void syncSubStoreWithConfig(config).catch((error) =>
+      mainLogger.warn('Failed to sync Sub-Store service', error)
+    )
   }
 })
 
@@ -360,6 +370,8 @@ app
       mainLogger.warn('Failed to start MCP server', error)
     )
     app.once('will-quit', () => {
+      stopSubStoreCron()
+      void stopSubStoreServer()
       void stopMcpServer()
       void stopWebServer()
     })
@@ -391,6 +403,12 @@ app
       .then(async (canContinue) => {
         if (!canContinue) return
         await init()
+        await startSubStoreServer().catch((err) =>
+          mainLogger.warn('Failed to start Sub-Store server on boot', err)
+        )
+        await startSubStoreCron().catch((err) =>
+          mainLogger.warn('Failed to start Sub-Store cron on boot', err)
+        )
       })
       .catch((error) => {
         mainLogger.error('Failed to initialize background services', error)

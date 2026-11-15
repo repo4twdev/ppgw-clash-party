@@ -85,7 +85,13 @@ interface IpcApi {
   getProfileImportInfo: (
     item: Pick<
       IProfileItem,
-      'url' | 'useProxy' | 'userAgent' | 'authToken' | 'allowFixedInterval' | 'updateTimeout'
+      | 'url'
+      | 'useProxy'
+      | 'userAgent'
+      | 'authToken'
+      | 'allowFixedInterval'
+      | 'updateTimeout'
+      | 'substore'
     >
   ) => Promise<Partial<IProfileItem>>
   setProfileStr: (id: string, str: string) => Promise<void>
@@ -255,6 +261,16 @@ interface IpcApi {
   getImageDataURL: (url: string) => Promise<string>
   relaunchApp: () => Promise<void>
   quitApp: () => Promise<void>
+  // Sub-Store
+  startSubStoreServer: () => Promise<void>
+  stopSubStoreServer: () => Promise<void>
+  restartSubStoreServer: () => Promise<void>
+  downloadSubStore: () => Promise<void>
+  getSubStoreStatus: () => Promise<ISubStoreStatus>
+  resetSubStoreToken: () => Promise<string>
+  subStoreSubs: () => Promise<ISubStoreSub[]>
+  subStoreCollections: () => Promise<ISubStoreSub[]>
+  subStoreFiles: () => Promise<ISubStoreSub[]>
   // PPGW Gateway & Appliance
   gatewayGetStatus: () => Promise<ISystemStatus>
   gatewayGetConfig: () => Promise<IGatewayConfig>
@@ -457,6 +473,16 @@ export const {
   getImageDataURL,
   relaunchApp,
   quitApp,
+  // Sub-Store
+  startSubStoreServer,
+  stopSubStoreServer,
+  restartSubStoreServer,
+  downloadSubStore,
+  getSubStoreStatus,
+  resetSubStoreToken,
+  subStoreSubs,
+  subStoreCollections,
+  subStoreFiles,
   // PPGW Gateway & Appliance
   gatewayGetStatus,
   gatewayGetConfig,

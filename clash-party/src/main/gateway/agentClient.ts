@@ -17,7 +17,15 @@ import {
 } from '../../shared/gateway'
 
 const execFilePromise = promisify(execFile)
-const TRANSIENT_DATA_ENTRIES = new Set(['work', 'test', 'cache', 'logs', '.factory-reset', 'auth'])
+const TRANSIENT_DATA_ENTRIES = new Set([
+  'work',
+  'test',
+  'cache',
+  'logs',
+  'substore',
+  '.factory-reset',
+  'auth'
+])
 
 export function isDockerMode(): boolean {
   return process.env.PPGW_DOCKER === '1'
@@ -394,6 +402,8 @@ async function reloadInMemoryConfigsAndRestartCore(wasRunning?: boolean): Promis
   if (wasRunning || hasCoreProcess()) {
     await restartCore(true)
   }
+  const { restartSubStoreServer } = await import('../resolve/subStore')
+  await restartSubStoreServer().catch(() => {})
 }
 
 async function exportBackupLocal(): Promise<Buffer> {
@@ -437,12 +447,22 @@ async function importBackupLocal(tarGz: Buffer): Promise<IApplyResult> {
     await execFilePromise('tar', ['--no-same-owner', '-xzf', archivePath, '-C', extractDir])
 
     const dockerSourceData = path.join(extractDir, 'data')
+    const applianceUserConfigData = path.join(
+      extractDir,
+      'var',
+      'lib',
+      'ppgw',
+      '.config',
+      'mihomo-party'
+    )
     const applianceSourceData = path.join(extractDir, 'var', 'lib', 'clash-party')
     const sourceDataDir = existsSync(dockerSourceData)
       ? dockerSourceData
-      : existsSync(applianceSourceData)
-        ? applianceSourceData
-        : null
+      : existsSync(applianceUserConfigData)
+        ? applianceUserConfigData
+        : existsSync(applianceSourceData)
+          ? applianceSourceData
+          : null
 
     if (!sourceDataDir) {
       throw new Error('Invalid backup archive: missing data or var/lib/clash-party directory')
@@ -479,6 +499,9 @@ async function factoryResetLocal(): Promise<IApplyResult> {
   const { closeTrafficUsageDatabase } = await import('../traffic/database')
   await closeTrafficUsageDatabase().catch(() => {})
 
+  const { stopSubStoreServer } = await import('../resolve/subStore')
+  await stopSubStoreServer().catch(() => {})
+
   const { hasCoreProcess, stopCore } = await import('../core/manager')
   const wasRunning = hasCoreProcess()
   if (wasRunning) {
@@ -503,6 +526,7 @@ async function factoryResetLocal(): Promise<IApplyResult> {
     'rules',
     'themes',
     'plugin-vault',
+    'sub-store-data',
     path.join('work', 'config.yaml')
   ]
   await Promise.all(

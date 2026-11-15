@@ -1,6 +1,7 @@
 import fs from 'fs'
 import AdmZip from 'adm-zip'
 import path from 'path'
+import { fileURLToPath } from 'url'
 import zlib from 'zlib'
 import { extract } from 'tar'
 import { execFileSync, execSync } from 'child_process'
@@ -20,7 +21,7 @@ async function fetchText(url) {
   return (await response.text()).trim()
 }
 
-const cwd = process.cwd()
+const cwd = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const TEMP_DIR = path.join(cwd, 'node_modules/.temp')
 const platform = process.platform
 
@@ -33,6 +34,7 @@ const smartOnly =
   rawArgs.includes('--smart-only') ||
   process.env.PPGW_SMART_ONLY === '1' ||
   process.env.PPGW_SMART_ONLY === 'true'
+const substoreOnly = rawArgs.includes('--substore-only')
 const SMART_ONLY_TASKS = new Set([
   'mihomo-smart',
   'smartmodel',
@@ -40,12 +42,15 @@ const SMART_ONLY_TASKS = new Set([
   'metadb',
   'geosite',
   'geoip',
-  'asn'
+  'asn',
+  'substore',
+  'substore-frontend'
 ])
+const SUBSTORE_ONLY_TASKS = new Set(['substore', 'substore-frontend'])
 
 function resolveTargetArch() {
   for (const raw of rawArgs) {
-    if (raw === '--smart-only') continue
+    if (raw === '--smart-only' || raw === '--substore-only') continue
     const candidate = raw.replace(/^--/, '')
     if (SUPPORTED_ARCHS.includes(candidate)) {
       return candidate
@@ -364,6 +369,39 @@ const resolveBundleMRS = () =>
     file: 'BundleMRS.7z',
     downloadURL: `https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/BundleMRS.7z`
   })
+const resolveSubStore = () =>
+  resolveResource({
+    file: 'sub-store.bundle.js',
+    downloadURL: `https://github.com/sub-store-org/Sub-Store/releases/latest/download/sub-store.bundle.js`
+  })
+const resolveSubStoreFrontend = async () => {
+  const tempDir = path.join(TEMP_DIR, 'sub-store-frontend')
+  const tempZip = path.join(tempDir, 'dist.zip')
+  const extractDir = path.join(tempDir, 'extracted')
+  fs.rmSync(tempDir, { recursive: true, force: true })
+  fs.mkdirSync(extractDir, { recursive: true })
+  try {
+    await downloadFile(
+      'https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip',
+      tempZip
+    )
+    const zip = new AdmZip(tempZip)
+    zip.extractAllTo(extractDir, true)
+    const nestedDist = path.join(extractDir, 'dist')
+    const sourceRoot = fs.existsSync(path.join(nestedDist, 'index.html')) ? nestedDist : extractDir
+    if (!fs.existsSync(path.join(sourceRoot, 'index.html'))) {
+      throw new Error('sub-store-frontend archive missing index.html')
+    }
+    const resDir = path.join(cwd, 'extra', 'files')
+    const targetPath = path.join(resDir, 'sub-store-frontend')
+    fs.mkdirSync(resDir, { recursive: true })
+    fs.rmSync(targetPath, { recursive: true, force: true })
+    fs.cpSync(sourceRoot, targetPath, { recursive: true, force: true })
+    console.log('[INFO]: sub-store-frontend finished')
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+}
 const resolveEnableLoopback = () =>
   resolveResource({
     file: 'enableLoopback.exe',
@@ -535,6 +573,8 @@ const tasks = [
   { name: 'geoip', func: resolveGeoIP, retry: 5 },
   { name: 'asn', func: resolveASN, retry: 5 },
   { name: 'bundlemrs', func: resolveBundleMRS, retry: 5 },
+  { name: 'substore', func: resolveSubStore, retry: 5 },
+  { name: 'substore-frontend', func: resolveSubStoreFrontend, retry: 5 },
   {
     name: 'font',
     func: resolveFont,
@@ -571,7 +611,11 @@ const tasks = [
   }
 ]
 
-const activeTasks = smartOnly ? tasks.filter((t) => SMART_ONLY_TASKS.has(t.name)) : tasks
+const activeTasks = substoreOnly
+  ? tasks.filter((t) => SUBSTORE_ONLY_TASKS.has(t.name))
+  : smartOnly
+    ? tasks.filter((t) => SMART_ONLY_TASKS.has(t.name))
+    : tasks
 
 async function runTask() {
   const task = activeTasks.shift()

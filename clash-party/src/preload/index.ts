@@ -182,6 +182,16 @@ const validInvokeChannels = [
   'getImageDataURL',
   'getAppInfo',
   'changeLanguage',
+  // Sub-Store
+  'startSubStoreServer',
+  'stopSubStoreServer',
+  'restartSubStoreServer',
+  'downloadSubStore',
+  'getSubStoreStatus',
+  'resetSubStoreToken',
+  'subStoreSubs',
+  'subStoreCollections',
+  'subStoreFiles',
   // PPGW Gateway & Appliance
   'gatewayGetStatus',
   'gatewayGetConfig',

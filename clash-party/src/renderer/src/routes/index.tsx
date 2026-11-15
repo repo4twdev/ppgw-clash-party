@@ -18,6 +18,7 @@ import {
   SbWeb,
   Settings,
   Sniffer,
+  SubStore,
   Sysnet,
   Sysproxy,
   Traffic,
@@ -26,7 +27,7 @@ import {
 
 export { useDeferredRoutePreload } from './route-pages'
 
-const DockerHiddenRoute: React.FC<{ children: React.ReactElement }> = ({ children }) => {
+function DockerHiddenRoute({ children }: { children: React.ReactElement }): React.ReactElement {
   if (isDockerRuntime()) {
     return <Navigate to="/proxies" replace />
   }
@@ -122,6 +123,10 @@ const routes = [
   {
     path: '/profiles',
     element: <Profiles />
+  },
+  {
+    path: '/substore',
+    element: <SubStore />
   },
   {
     path: '/settings',

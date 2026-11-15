@@ -5,20 +5,32 @@ import {
   Dropdown,
   DropdownItem,
   DropdownMenu,
+  DropdownSection,
   DropdownTrigger,
   Input
 } from '@heroui/react'
 import BasePage from '@renderer/components/base/base-page'
+import SubStoreIcon from '@renderer/components/base/substore-icon'
 import { toast } from '@renderer/components/base/toast'
 import ProfileItem from '@renderer/components/profiles/profile-item'
 import PluginItem from '@renderer/components/plugins/plugin-item'
 import PluginInstallModal from '@renderer/components/plugins/plugin-install-modal'
 import EditInfoModal from '@renderer/components/profiles/edit-info-modal'
+import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { useProfileConfig } from '@renderer/hooks/use-profile-config'
 import { usePluginConfig } from '@renderer/hooks/use-plugin-config'
-import { getFilePath, getLocalConfig, readTextFile, updatePluginProfile } from '@renderer/utils/ipc'
+import {
+  getFilePath,
+  getLocalConfig,
+  readTextFile,
+  subStoreCollections,
+  subStoreFiles,
+  subStoreSubs,
+  updatePluginProfile
+} from '@renderer/utils/ipc'
 import type { KeyboardEvent } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { MdContentPaste } from 'react-icons/md'
 import { TbPuzzle } from 'react-icons/tb'
 import {
@@ -40,6 +52,9 @@ import { isLocalProfile } from '../../../shared/local-config'
 
 const Profiles: React.FC = () => {
   const { t } = useTranslation()
+  const navigate = useNavigate()
+  const { appConfig } = useAppConfig()
+  const { useSubStore = true } = appConfig || {}
   const {
     profileConfig,
     setProfileConfig,
@@ -54,6 +69,12 @@ const Profiles: React.FC = () => {
   const [useProxy, setUseProxy] = useState(false)
   const [importItem, setImportItem] = useState<Partial<IProfileItem> | null>(null)
   const [updating, setUpdating] = useState(false)
+  const [subStoreLoading, setSubStoreLoading] = useState(false)
+  const [subStoreData, setSubStoreData] = useState<{
+    subs: ISubStoreSub[]
+    collections: ISubStoreSub[]
+    files: ISubStoreSub[]
+  }>({ subs: [], collections: [], files: [] })
   const [fileOver, setFileOver] = useState(false)
   const [url, setUrl] = useState('')
   const [, setNow] = useState(new Date())
@@ -119,6 +140,76 @@ const Profiles: React.FC = () => {
       useProxy
     })
   }
+
+  const refreshSubStoreCatalog = useCallback(async (): Promise<void> => {
+    if (!useSubStore) return
+    setSubStoreLoading(true)
+    try {
+      const [subs, collections, files] = await Promise.all([
+        subStoreSubs().catch(() => []),
+        subStoreCollections().catch(() => []),
+        subStoreFiles().catch(() => [])
+      ])
+      setSubStoreData({ subs, collections, files })
+    } finally {
+      setSubStoreLoading(false)
+    }
+  }, [useSubStore])
+
+  const handleSelectSubStoreEntry = useCallback(
+    async (entry: ISubStoreSub, relPath: string): Promise<void> => {
+      const displayName = entry.displayName || entry['display-name'] || entry.name
+      const existing = items.find(
+        (item) =>
+          item.type === 'remote' &&
+          (item.url === relPath ||
+            (Boolean(item.substore) &&
+              typeof item.url === 'string' &&
+              (item.url.endsWith(relPath) || item.url.includes(`${relPath}?`))))
+      )
+
+      if (existing) {
+        setUpdating(true)
+        try {
+          await addProfileItem({ ...existing, substore: true })
+          toast.success(t('profiles.substore.synced', { name: existing.name }))
+        } catch (err) {
+          toast.error(String(err))
+        } finally {
+          setUpdating(false)
+        }
+        return
+      }
+
+      if (hasLocalProfile) {
+        setImportItem({
+          name: displayName,
+          type: 'remote',
+          url: relPath,
+          substore: true,
+          useProxy: false
+        })
+        return
+      }
+
+      setUpdating(true)
+      try {
+        await addProfileItem({
+          name: displayName,
+          type: 'remote',
+          url: relPath,
+          substore: true,
+          useProxy: false
+        })
+        toast.success(t('profiles.notification.importSuccess'))
+      } catch (err) {
+        toast.error(String(err))
+      } finally {
+        setUpdating(false)
+      }
+    },
+    [addProfileItem, hasLocalProfile, items, t]
+  )
   const pageRef = useRef<HTMLDivElement>(null)
 
   const onDragEnd = async (event: DragEndEvent): Promise<void> => {
@@ -326,6 +417,184 @@ const Profiles: React.FC = () => {
             <Button size="sm" color="primary" isDisabled={isUrlEmpty} onPress={handleImport}>
               {t('profiles.import')}
             </Button>
+            {useSubStore && (
+              <Dropdown
+                onOpenChange={(open) => {
+                  if (open) void refreshSubStoreCatalog()
+                }}
+              >
+                <DropdownTrigger>
+                  <Button
+                    className="substore-import"
+                    size="sm"
+                    isIconOnly
+                    variant="flat"
+                    color="primary"
+                    title={t('substore.title')}
+                  >
+                    <SubStoreIcon className="text-lg" />
+                  </Button>
+                </DropdownTrigger>
+                <DropdownMenu
+                  aria-label="Sub-Store"
+                  className="max-h-[70vh] overflow-y-auto"
+                  onAction={async (key) => {
+                    const keyStr = String(key)
+                    if (keyStr === 'visit-substore') {
+                      navigate('/substore')
+                      return
+                    }
+                    if (keyStr.startsWith('sub:')) {
+                      const name = keyStr.slice(4)
+                      const entry = subStoreData.subs.find((s) => s.name === name)
+                      if (entry) {
+                        await handleSelectSubStoreEntry(
+                          entry,
+                          `/download/${encodeURIComponent(entry.name)}`
+                        )
+                      }
+                      return
+                    }
+                    if (keyStr.startsWith('col:')) {
+                      const name = keyStr.slice(4)
+                      const entry = subStoreData.collections.find((c) => c.name === name)
+                      if (entry) {
+                        await handleSelectSubStoreEntry(
+                          entry,
+                          `/download/collection/${encodeURIComponent(entry.name)}`
+                        )
+                      }
+                      return
+                    }
+                    if (keyStr.startsWith('file:')) {
+                      const name = keyStr.slice(5)
+                      const entry = subStoreData.files.find((f) => f.name === name)
+                      if (entry) {
+                        await handleSelectSubStoreEntry(
+                          entry,
+                          `/api/file/${encodeURIComponent(entry.name)}`
+                        )
+                      }
+                    }
+                  }}
+                >
+                  <DropdownSection
+                    showDivider={
+                      subStoreLoading ||
+                      subStoreData.subs.length > 0 ||
+                      subStoreData.collections.length > 0 ||
+                      subStoreData.files.length > 0
+                    }
+                  >
+                    <DropdownItem
+                      key="visit-substore"
+                      startContent={<SubStoreIcon className="text-base" />}
+                    >
+                      {t('profiles.substore.visit')}
+                    </DropdownItem>
+                  </DropdownSection>
+
+                  {subStoreLoading ? (
+                    <DropdownSection>
+                      <DropdownItem key="loading" isReadOnly className="text-default-400">
+                        {t('common.loading')}
+                      </DropdownItem>
+                    </DropdownSection>
+                  ) : null}
+
+                  {!subStoreLoading &&
+                  subStoreData.subs.length === 0 &&
+                  subStoreData.collections.length === 0 &&
+                  subStoreData.files.length === 0 ? (
+                    <DropdownSection>
+                      <DropdownItem key="empty" isReadOnly className="text-default-400">
+                        {t('profiles.substore.empty')}
+                      </DropdownItem>
+                    </DropdownSection>
+                  ) : null}
+
+                  {subStoreData.subs.length > 0 ? (
+                    <DropdownSection
+                      title={t('profiles.substore.subs')}
+                      showDivider={
+                        subStoreData.collections.length > 0 || subStoreData.files.length > 0
+                      }
+                    >
+                      {subStoreData.subs.map((sub) => {
+                        const relPath = `/download/${encodeURIComponent(sub.name)}`
+                        const isLinked = items.some(
+                          (p) =>
+                            p.type === 'remote' &&
+                            (p.url === relPath ||
+                              (Boolean(p.substore) && Boolean(p.url?.includes(relPath))))
+                        )
+                        return (
+                          <DropdownItem
+                            key={`sub:${sub.name}`}
+                            description={
+                              isLinked ? t('profiles.substore.syncHint') : sub.name
+                            }
+                          >
+                            {sub.displayName || sub['display-name'] || sub.name}
+                          </DropdownItem>
+                        )
+                      })}
+                    </DropdownSection>
+                  ) : null}
+
+                  {subStoreData.collections.length > 0 ? (
+                    <DropdownSection
+                      title={t('profiles.substore.collections')}
+                      showDivider={subStoreData.files.length > 0}
+                    >
+                      {subStoreData.collections.map((col) => {
+                        const relPath = `/download/collection/${encodeURIComponent(col.name)}`
+                        const isLinked = items.some(
+                          (p) =>
+                            p.type === 'remote' &&
+                            (p.url === relPath ||
+                              (Boolean(p.substore) && Boolean(p.url?.includes(relPath))))
+                        )
+                        return (
+                          <DropdownItem
+                            key={`col:${col.name}`}
+                            description={
+                              isLinked ? t('profiles.substore.syncHint') : col.name
+                            }
+                          >
+                            {col.displayName || col['display-name'] || col.name}
+                          </DropdownItem>
+                        )
+                      })}
+                    </DropdownSection>
+                  ) : null}
+
+                  {subStoreData.files.length > 0 ? (
+                    <DropdownSection title={t('profiles.substore.files')}>
+                      {subStoreData.files.map((file) => {
+                        const relPath = `/api/file/${encodeURIComponent(file.name)}`
+                        const isLinked = items.some(
+                          (p) =>
+                            p.type === 'remote' &&
+                            (p.url === relPath ||
+                              (Boolean(p.substore) && Boolean(p.url?.includes(relPath))))
+                        )
+                        return (
+                          <DropdownItem
+                            key={`file:${file.name}`}
+                            description={
+                              isLinked ? t('profiles.substore.syncHint') : file.name
+                            }
+                          >
+                            {file.displayName || file['display-name'] || file.name}
+                          </DropdownItem>
+                        )
+                      })}
+                    </DropdownSection>
+                  ) : null}
+                </DropdownMenu>
+              </Dropdown>
+            )}
             <Dropdown>
               <DropdownTrigger>
                 <Button className="new-profile" size="sm" isIconOnly color="primary">

@@ -346,7 +346,19 @@ export async function addProfileItem(
     hasLocalProfile && sourceOptions === undefined
       ? await (await import('../local/store')).getLocalState()
       : undefined
-  const newItem = await createProfile(item)
+  const isSourceHint =
+    sourceOptions !== undefined ||
+    Boolean(
+      hasLocalProfile &&
+        localState &&
+        (item.id || item.name || item.url) &&
+        isLinkedLocalSource(localState, {
+          id: item.id || '',
+          name: item.name || '',
+          url: item.url
+        })
+    )
+  const newItem = await createProfile(item, { isLocalSource: isSourceHint })
   const sourceProfile =
     sourceOptions !== undefined ||
     Boolean(hasLocalProfile && localState && isLinkedLocalSource(localState, newItem))
@@ -516,10 +528,39 @@ function redactSubscriptionUrl(url: string): string {
     if (urlObj.username) urlObj.username = '***'
     if (urlObj.password) urlObj.password = '***'
     if (urlObj.search) urlObj.search = '?***'
+    urlObj.pathname = urlObj.pathname.replace(
+      /^(?:\/sub-store-api)?\/[0-9a-f]{32,64}(\/(?:download|api\/file|share)\/)/i,
+      '/***$1'
+    )
     return urlObj.toString()
   } catch {
     return url.includes('?') ? `${url.split('?')[0]}?***` : url
   }
+}
+
+function isLoopbackHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '[::1]'
+    )
+  } catch {
+    return false
+  }
+}
+
+function isSubStoreUrlShape(url: string | undefined): boolean {
+  if (!url) return false
+  const trimmed = url.trim()
+  return (
+    trimmed.startsWith('/download/') ||
+    trimmed.startsWith('/api/file/') ||
+    trimmed.startsWith('/share/') ||
+    trimmed.includes('/sub-store-api/')
+  )
 }
 
 function normalizeAxiosHeaders(headers: AxiosResponse['headers']): Record<string, string> {
@@ -536,7 +577,7 @@ function normalizeAxiosHeaders(headers: AxiosResponse['headers']): Record<string
 
 function profileNameFromUrl(url: string): string | undefined {
   try {
-    const pathname = new URL(url).pathname.replace(/\/+$/, '')
+    const pathname = new URL(url, 'http://localhost').pathname.replace(/\/+$/, '')
     const segment = pathname.split('/').pop()
     if (!segment) return undefined
     const name = decodeURIComponent(segment).replace(/\.(ya?ml|json)$/i, '')
@@ -651,8 +692,12 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
   return { data, headers: responseHeaders }
 }
 
-export async function createProfile(item: Partial<IProfileItem>): Promise<IProfileItem> {
+export async function createProfile(
+  item: Partial<IProfileItem>,
+  options?: { isLocalSource?: boolean }
+): Promise<IProfileItem> {
   const id = item.id || new Date().getTime().toString(16)
+  const isSubStore = Boolean(item.substore || isSubStoreUrlShape(item.url))
   const newItem: IProfileItem = {
     id,
     name: item.name || (item.type === 'remote' ? 'Remote File' : 'Local File'),
@@ -670,7 +715,8 @@ export async function createProfile(item: Partial<IProfileItem>): Promise<IProfi
     userAgent: item.userAgent,
     ageSecretKey: item.ageSecretKey,
     updated: new Date().getTime(),
-    updateTimeout: item.updateTimeout
+    updateTimeout: item.updateTimeout,
+    ...(isSubStore ? { substore: true } : {})
   }
 
   if (newItem.type === 'local') {
@@ -681,11 +727,14 @@ export async function createProfile(item: Partial<IProfileItem>): Promise<IProfi
   // Remote
   if (!item.url) throw new Error('Empty URL')
 
-  const profileUrl = item.url
+  const { completeStandalonePureProxiesYaml, resolveSubStoreProfileUrl } =
+    await import('../resolve/subStore')
+  const profileUrl = (await resolveSubStoreProfileUrl(item.url, isSubStore)) || item.url
+  const loopbackFetch = isLoopbackHttpUrl(profileUrl)
   await profileLogger.info(
     `Creating/updating remote profile id=${id} name=${newItem.name} url=${redactSubscriptionUrl(
       profileUrl
-    )} useProxy=${newItem.useProxy}`
+    )} useProxy=${loopbackFetch ? false : newItem.useProxy} substore=${isSubStore}`
   )
   const dedupKey = `${id}::${profileUrl}`
   const existing = inflightRemoteFetches.get(dedupKey)
@@ -718,7 +767,9 @@ export async function createProfile(item: Partial<IProfileItem>): Promise<IProfi
       fetchAndValidateSubscription({ ...baseOptions, useProxy, timeout })
 
     let result: FetchResult
-    if (newItem.useProxy) {
+    if (loopbackFetch) {
+      result = await fetchSub(false, userItemTimeoutMs)
+    } else if (newItem.useProxy) {
       result = await fetchSub(true, userItemTimeoutMs)
     } else {
       try {
@@ -739,7 +790,15 @@ export async function createProfile(item: Partial<IProfileItem>): Promise<IProfi
       }
     }
 
-    const { data, headers } = result
+    let { data } = result
+    const { headers } = result
+
+    // When a Sub-Store subscription (or pure-node subscription) is used as a standalone Profile
+    // rather than a Local Config node source, synthesize base PROXY/AUTO/FINAL groups + rules
+    // if missing so Smart Core Override and rule-mode routing work immediately out of the box.
+    if (isSubStore && !options?.isLocalSource && !newItem.ageSecretKey) {
+      data = completeStandalonePureProxiesYaml(data, yamlMaxAliasCount)
+    }
 
     if (headers['content-disposition'] && newItem.name === 'Remote File') {
       newItem.name = parseFilename(headers['content-disposition'])
@@ -778,7 +837,13 @@ export async function createProfile(item: Partial<IProfileItem>): Promise<IProfi
 export async function getProfileImportInfo(
   item: Pick<
     IProfileItem,
-    'url' | 'useProxy' | 'userAgent' | 'authToken' | 'allowFixedInterval' | 'updateTimeout'
+    | 'url'
+    | 'useProxy'
+    | 'userAgent'
+    | 'authToken'
+    | 'allowFixedInterval'
+    | 'updateTimeout'
+    | 'substore'
   >
 ): Promise<Partial<IProfileItem>> {
   if (!item.url) return {}
@@ -803,7 +868,10 @@ export async function getProfileImportInfo(
     'Accept-Encoding': 'identity'
   }
   if (item.authToken) headers.Authorization = item.authToken
-  const requestUrl = item.url
+  const isSubStore = Boolean(item.substore || isSubStoreUrlShape(item.url))
+  const { resolveSubStoreProfileUrl } = await import('../resolve/subStore')
+  const requestUrl = (await resolveSubStoreProfileUrl(item.url, isSubStore)) || item.url
+  const loopbackFetch = isLoopbackHttpUrl(requestUrl)
   let proxy:
     | {
         protocol: 'http'
@@ -811,7 +879,7 @@ export async function getProfileImportInfo(
         port: number
       }
     | false = false
-  if (item.useProxy && mixedPort !== 0) {
+  if (!loopbackFetch && item.useProxy && mixedPort !== 0) {
     proxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
   }
   const timeout =
@@ -830,7 +898,7 @@ export async function getProfileImportInfo(
   try {
     response = await request(proxy)
   } catch {
-    if (!proxy && mixedPort !== 0) {
+    if (!loopbackFetch && !proxy && mixedPort !== 0) {
       try {
         responseProxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
         response = await request(responseProxy)
@@ -841,7 +909,12 @@ export async function getProfileImportInfo(
       return fallbackName ? { name: fallbackName } : {}
     }
   }
-  if ((response.status < 200 || response.status >= 300) && !proxy && mixedPort !== 0) {
+  if (
+    (response.status < 200 || response.status >= 300) &&
+    !loopbackFetch &&
+    !proxy &&
+    mixedPort !== 0
+  ) {
     try {
       responseProxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
       response = await request(responseProxy)

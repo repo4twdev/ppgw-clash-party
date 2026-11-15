@@ -16,9 +16,11 @@ import {
   profileConfigPath,
   profilesDir,
   rulesDir,
+  subStoreDataDir,
   themesDir
 } from '../utils/dirs'
 import { getAppConfig } from '../config'
+import { restartSubStoreServer } from './subStore'
 
 let backupCronJob: Cron | null = null
 
@@ -65,11 +67,11 @@ async function getWebDAVClient(): Promise<WebDAVContext> {
   const clientOptions: Parameters<typeof createClient>[1] =
     webdavUsername || webdavPassword
       ? {
-          authType: AuthType.None,
-          headers: {
-            Authorization: `Basic ${Buffer.from(`${webdavUsername}:${webdavPassword}`, 'utf-8').toString('base64')}`
-          }
+        authType: AuthType.None,
+        headers: {
+          Authorization: `Basic ${Buffer.from(`${webdavUsername}:${webdavPassword}`, 'utf-8').toString('base64')}`
         }
+      }
       : {}
 
   if (webdavIgnoreCert) {
@@ -83,7 +85,7 @@ async function getWebDAVClient(): Promise<WebDAVContext> {
   return { client, webdavDir, webdavMaxBackups }
 }
 
-function createBackupZip(): AdmZip {
+export function createBackupZip(): AdmZip {
   const zip = new AdmZip()
 
   const files = [
@@ -97,7 +99,8 @@ function createBackupZip(): AdmZip {
     { path: themesDir(), name: 'themes' },
     { path: profilesDir(), name: 'profiles' },
     { path: overrideDir(), name: 'override' },
-    { path: rulesDir(), name: 'rules' }
+    { path: rulesDir(), name: 'rules' },
+    { path: subStoreDataDir(), name: 'sub-store-data' }
   ]
 
   for (const file of files) {
@@ -169,6 +172,10 @@ export async function webdavRestore(filename: string): Promise<void> {
   const zipData = await client.getFileContents(`${webdavDir}/${filename}`)
   const zip = new AdmZip(zipData as Buffer)
   zip.extractAllTo(dataDir(), true)
+  await getAppConfig(true)
+  await restartSubStoreServer().catch((error) =>
+    systemLogger.warn('Failed to restart Sub-Store after WebDAV restore', error)
+  )
 }
 
 export async function listWebdavBackups(): Promise<string[]> {
@@ -280,6 +287,10 @@ export async function importLocalBackup(): Promise<boolean> {
     const filePath = result.filePaths[0]
     const zip = new AdmZip(filePath)
     zip.extractAllTo(dataDir(), true)
+    await getAppConfig(true)
+    await restartSubStoreServer().catch((error) =>
+      systemLogger.warn('Failed to restart Sub-Store after restoring local backup', error)
+    )
     await systemLogger.info(`Local backup imported from: ${filePath}`)
     return true
   }

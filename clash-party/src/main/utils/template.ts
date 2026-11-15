@@ -20,6 +20,16 @@ const isDockerMode = process.env.PPGW_DOCKER === '1'
 const DOCKER_HIDDEN_SIDER_CARDS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb'])
 
 export const defaultConfig: IAppConfig = {
+  useSubStore: true,
+  subStoreAllowLan: true,
+  subStoreToken: '',
+  useCustomSubStore: false,
+  customSubStoreUrl: '',
+  useProxyInSubStore: false,
+  subStoreBackendSyncCron: '',
+  subStoreBackendDownloadCron: '',
+  subStoreBackendUploadCron: '',
+  substoreCardStatus: 'col-span-1',
   mcpEnabled: false,
   mcpPort: 28765,
   mcpToken: '',

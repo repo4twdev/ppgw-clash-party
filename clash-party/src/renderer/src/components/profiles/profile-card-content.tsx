@@ -1,4 +1,5 @@
 import { Button, CardBody, CardFooter, Chip, Progress } from '@heroui/react'
+import SubStoreIcon from '@renderer/components/base/substore-icon'
 import { calcPercent, calcTraffic } from '@renderer/utils/calc'
 import dayjs from '@renderer/utils/dayjs'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
@@ -8,7 +9,7 @@ import type { ReactNode } from 'react'
 /* eslint-disable react/prop-types */
 
 interface Props {
-  info: Pick<IProfileItem, 'name' | 'type' | 'updated' | 'extra'>
+  info: Pick<IProfileItem, 'name' | 'type' | 'updated' | 'extra' | 'substore'>
   isCurrent?: boolean
   actions: ReactNode
 }
@@ -31,12 +32,20 @@ const ProfileCardContent: React.FC<Props> = (props) => {
     <>
       <CardBody className="pb-1">
         <div className="flex justify-between h-8">
-          <h3
-            title={info?.name}
-            className={`text-ellipsis whitespace-nowrap overflow-hidden text-md font-bold leading-8 ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
-          >
-            {info?.name}
-          </h3>
+          <div className="flex items-center gap-1.5 min-w-0">
+            {info.substore && (
+              <SubStoreIcon
+                title="Sub-Store"
+                className={`shrink-0 text-[18px] ${isCurrent ? 'text-primary-foreground' : 'text-primary'}`}
+              />
+            )}
+            <h3
+              title={info?.name}
+              className={`text-ellipsis whitespace-nowrap overflow-hidden text-md font-bold leading-8 ${isCurrent ? 'text-primary-foreground' : 'text-foreground'}`}
+            >
+              {info?.name}
+            </h3>
+          </div>
           {actions}
         </div>
         {info.type === 'remote' && extra && (
@@ -85,6 +94,15 @@ const ProfileCardContent: React.FC<Props> = (props) => {
                   className={`${isCurrent ? 'text-primary-foreground border-primary-foreground' : 'border-primary text-primary'}`}
                 >
                   {typeChip}
+                </Chip>
+              )}
+              {info.substore && (
+                <Chip
+                  size="sm"
+                  variant="bordered"
+                  className={`${isCurrent ? 'text-primary-foreground border-primary-foreground' : 'border-primary text-primary'}`}
+                >
+                  Sub-Store
                 </Chip>
               )}
             </div>

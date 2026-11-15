@@ -263,6 +263,41 @@ if [[ ! -f "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin" ]]; then
   fi
 fi
 
+if [[ ! -f "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store.bundle.js" ]]; then
+  if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/sub-store.bundle.js" ]]; then
+    cp -f "${DL_CACHE}/sub-store.bundle.js" "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store.bundle.js"
+  else
+    curl -fsSL "https://github.com/sub-store-org/Sub-Store/releases/latest/download/sub-store.bundle.js" \
+      -o "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store.bundle.js"
+    [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store.bundle.js" "${DL_CACHE}/sub-store.bundle.js"
+  fi
+fi
+
+if [[ ! -f "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store-frontend/index.html" ]]; then
+  if [[ "${USE_CACHE}" == "1" && -d "${DL_CACHE}/sub-store-frontend" && -f "${DL_CACHE}/sub-store-frontend/index.html" ]]; then
+    rm -rf "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store-frontend"
+    cp -r "${DL_CACHE}/sub-store-frontend" "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store-frontend"
+  else
+    SS_TMP="$(mktemp -d)"
+    curl -fsSL "https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip" \
+      -o "${SS_TMP}/dist.zip"
+    python3 - "${SS_TMP}/dist.zip" "${SS_TMP}/extracted" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    zf.extractall(sys.argv[2])
+PY
+    SS_SRC="${SS_TMP}/extracted"
+    [[ -f "${SS_TMP}/extracted/dist/index.html" ]] && SS_SRC="${SS_TMP}/extracted/dist"
+    rm -rf "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store-frontend"
+    cp -r "${SS_SRC}" "${ROOTFS_DIR}/opt/clash-party/resources/files/sub-store-frontend"
+    if [[ "${USE_CACHE}" == "1" ]]; then
+      rm -rf "${DL_CACHE}/sub-store-frontend"
+      cp -r "${SS_SRC}" "${DL_CACHE}/sub-store-frontend"
+    fi
+    rm -rf "${SS_TMP}"
+  fi
+fi
+
 if [[ ! -x "${ROOTFS_DIR}/usr/bin/cloudflared" ]]; then
   CF_CACHED="${DL_CACHE}/cloudflared-${CLOUDFLARED_VERSION}-${ARCH}"
   if [[ "${USE_CACHE}" == "1" && -f "${CF_CACHED}" ]]; then
