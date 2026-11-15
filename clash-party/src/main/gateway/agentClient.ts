@@ -171,7 +171,11 @@ function requestUnixSocket(
   })
 }
 
-async function agentJson<T>(method: 'GET' | 'POST', urlPath: string, payload?: unknown): Promise<T> {
+async function agentJson<T>(
+  method: 'GET' | 'POST',
+  urlPath: string,
+  payload?: unknown
+): Promise<T> {
   const body = payload !== undefined ? Buffer.from(JSON.stringify(payload), 'utf-8') : undefined
   const res = await requestUnixSocket(method, urlPath, body, 'application/json')
   const text = res.body.toString('utf-8')
@@ -375,8 +379,10 @@ async function copyDirectorySafe(
 async function reloadInMemoryConfigsAndRestartCore(wasRunning?: boolean): Promise<void> {
   const { initBasic } = await import('../utils/init')
   await initBasic(true)
-  const [{ getAppConfig, getControledMihomoConfig, getOverrideConfig, getProfileConfig }, { getPluginConfig }] =
-    await Promise.all([import('../config'), import('../config/plugin')])
+  const [
+    { getAppConfig, getControledMihomoConfig, getOverrideConfig, getProfileConfig },
+    { getPluginConfig }
+  ] = await Promise.all([import('../config'), import('../config/plugin')])
   await Promise.all([
     getAppConfig(true),
     getControledMihomoConfig(true),
@@ -555,7 +561,13 @@ export async function agentImportBackup(tarGz: Buffer): Promise<IApplyResult> {
   }
   let restoredLocally = false
   try {
-    const res = await requestUnixSocket('POST', '/v1/backup/import', tarGz, 'application/gzip', 60000)
+    const res = await requestUnixSocket(
+      'POST',
+      '/v1/backup/import',
+      tarGz,
+      'application/gzip',
+      60000
+    )
     const parsed = JSON.parse(res.body.toString('utf-8')) as IApplyResult & { error?: string }
     if (res.statusCode >= 400) {
       throw new Error(parsed.error || `Backup import failed (${res.statusCode})`)
@@ -601,6 +613,24 @@ export async function agentFactoryReset(): Promise<IApplyResult> {
   } catch (err) {
     if (isSocketMissingError(err)) {
       return await factoryResetLocal()
+    }
+    throw err
+  }
+}
+
+export async function agentReboot(): Promise<IApplyResult> {
+  if (isDockerMode()) {
+    throw new Error('Docker 容器模式下不支持重启宿主机系统，请在宿主机重启容器')
+  }
+  try {
+    return await agentJson<IApplyResult>('POST', '/v1/reboot')
+  } catch (err) {
+    if (isSocketMissingError(err)) {
+      return {
+        ok: true,
+        reload_type: 'reboot',
+        message: '开发预览模式下已模拟系统重启请求 (sb-agent 未运行)'
+      }
     }
     throw err
   }

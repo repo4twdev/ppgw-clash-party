@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# PPGW Appliance nftables wrapper:
+# - Executes /usr/sbin/nft directly when invoked by root or when /usr/sbin/nft carries CAP_NET_ADMIN.
+# - Falls back to sb-agent (/v1/nftables over /run/ppgw-agent.sock) for read-only inspection
+#   by ppgw-admin members (Web PTY / Kiosk terminal / SSH) if direct execution lacks permissions.
+set -uo pipefail
+
+REAL_NFT="${PPGW_REAL_NFT_BIN:-/usr/sbin/nft}"
+SOCK="${PPGW_AGENT_SOCK:-/run/ppgw-agent.sock}"
+
+if [[ "$(id -u)" -eq 0 ]]; then
+  exec "${REAL_NFT}" "$@"
+fi
+
+if [[ -x "${REAL_NFT}" ]]; then
+  err_file="$(mktemp /tmp/ppgw-nft-err.XXXXXX 2>/dev/null || echo "")"
+  if [[ -n "${err_file}" ]]; then
+    "${REAL_NFT}" "$@" 2>"${err_file}"
+    rc=$?
+    err_txt="$(cat "${err_file}" 2>/dev/null || true)"
+    if [[ ${rc} -eq 0 ]]; then
+      [[ -s "${err_file}" ]] && cat "${err_file}" >&2
+      rm -f "${err_file}"
+      exit 0
+    fi
+    if [[ "${err_txt}" != *"Operation not permitted"* && "${err_txt}" != *"Permission denied"* && "${err_txt}" != *"you must be root"* ]]; then
+      [[ -s "${err_file}" ]] && cat "${err_file}" >&2
+      rm -f "${err_file}"
+      exit "${rc}"
+    fi
+    rm -f "${err_file}"
+  fi
+fi
+
+if [[ -S "${SOCK}" ]] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  payload="$(jq -nc '$ARGS.positional | {args: .}' --args -- "$@")"
+  resp="$(curl -sS --max-time 10 --unix-socket "${SOCK}" \
+    -H 'Content-Type: application/json' \
+    -X POST -d "${payload}" \
+    "http://localhost/v1/nftables" 2>/dev/null || true)"
+  if [[ -n "${resp}" ]] && jq -e 'has("exit_code")' >/dev/null 2>&1 <<<"${resp}"; then
+    jq -j '.stdout // ""' <<<"${resp}"
+    jq -j '.stderr // ""' <<<"${resp}" >&2
+    exit "$(jq -r '.exit_code // 1' <<<"${resp}")"
+  elif [[ -n "${resp}" ]] && jq -e 'has("error")' >/dev/null 2>&1 <<<"${resp}"; then
+    jq -r '.error' <<<"${resp}" >&2
+    exit 1
+  fi
+fi
+
+exec "${REAL_NFT}" "$@"

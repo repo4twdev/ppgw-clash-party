@@ -1,5 +1,17 @@
 import { spawn, type ChildProcess } from 'child_process'
-import { accessSync, constants, existsSync } from 'fs'
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'fs'
+import os from 'os'
+import path from 'path'
 import type { WebSocket } from 'ws'
 import { broadcastWebEvent } from './eventBus'
 
@@ -31,13 +43,159 @@ function resolveAccessibleCwd(): string {
   return '/tmp'
 }
 
-function buildPtyEnv(): NodeJS.ProcessEnv {
+const NFT_HELPER_CJS = `'use strict'
+const { spawnSync } = require('child_process')
+const fs = require('fs')
+const http = require('http')
+
+const args = process.argv.slice(2)
+const realNft = process.env.PPGW_REAL_NFT_BIN || '/usr/sbin/nft'
+const sock = process.env.PPGW_AGENT_SOCK || '/run/ppgw-agent.sock'
+
+let fallbackStderr = ''
+let fallbackCode = 1
+
+if (fs.existsSync(realNft)) {
+  const res = spawnSync(realNft, args, { encoding: 'utf-8' })
+  if (!res.error && res.status === 0) {
+    if (res.stdout) process.stdout.write(res.stdout)
+    if (res.stderr) process.stderr.write(res.stderr)
+    process.exit(0)
+  }
+  const errMsg = (res.stderr || '') + (res.error ? String(res.error.message || res.error) : '')
+  if (!/Operation not permitted|Permission denied|you must be root|EACCES/i.test(errMsg)) {
+    if (res.stdout) process.stdout.write(res.stdout)
+    if (res.stderr) process.stderr.write(res.stderr)
+    process.exit(typeof res.status === 'number' ? res.status : 1)
+  }
+  fallbackStderr = res.stderr || errMsg + '\\n'
+  fallbackCode = typeof res.status === 'number' ? res.status : 1
+}
+
+if (!fs.existsSync(sock)) {
+  process.stderr.write(
+    fallbackStderr || 'Error: nft permission denied and sb-agent socket (' + sock + ') is unavailable\\n'
+  )
+  process.exit(fallbackCode)
+}
+
+const payload = Buffer.from(JSON.stringify({ args }), 'utf-8')
+const req = http.request(
+  {
+    socketPath: sock,
+    path: '/v1/nftables',
+    method: 'POST',
+    headers: {
+      Host: 'localhost',
+      Connection: 'close',
+      'Content-Type': 'application/json',
+      'Content-Length': payload.length
+    },
+    timeout: 10000
+  },
+  (res) => {
+    const chunks = []
+    res.on('data', (c) => chunks.push(c))
+    res.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf-8')
+      try {
+        const parsed = text ? JSON.parse(text) : {}
+        if (typeof parsed.exit_code === 'number') {
+          if (parsed.stdout) process.stdout.write(String(parsed.stdout))
+          if (parsed.stderr) process.stderr.write(String(parsed.stderr))
+          process.exit(parsed.exit_code)
+        }
+        if (parsed.error) {
+          process.stderr.write('Error: ' + parsed.error + '\\n')
+          process.exit(1)
+        }
+      } catch {
+        // fall through
+      }
+      process.stderr.write(
+        fallbackStderr || 'Error: invalid response from sb-agent (' + res.statusCode + ')\\n'
+      )
+      process.exit(fallbackCode)
+    })
+  }
+)
+
+req.on('timeout', () => {
+  req.destroy(new Error('sb-agent /v1/nftables timed out'))
+})
+req.on('error', (err) => {
+  process.stderr.write(
+    fallbackStderr || 'Error: failed to query sb-agent nftables: ' + err.message + '\\n'
+  )
+  process.exit(fallbackCode)
+})
+req.write(payload)
+req.end()
+`
+
+function shellSingleQuote(val: string): string {
+  return `'${val.replace(/'/g, `'\\''`)}'`
+}
+
+function writeExecutableIfChanged(targetPath: string, content: string, mode: number): void {
+  try {
+    if (existsSync(targetPath) && readFileSync(targetPath, 'utf-8') === content) {
+      chmodSync(targetPath, mode)
+      return
+    }
+  } catch {
+    // rewrite via atomic rename below
+  }
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
+  try {
+    writeFileSync(tmpPath, content, { mode })
+    chmodSync(tmpPath, mode)
+    renameSync(tmpPath, targetPath)
+  } catch (err) {
+    rmSync(tmpPath, { force: true })
+    throw err
+  }
+}
+
+export function ensurePtyShimDir(): string | null {
+  if (process.platform !== 'linux' || process.env.PPGW_DOCKER === '1') {
+    return null
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0
+  if (uid === 0) {
+    return null
+  }
+  try {
+    const shimDir = process.env.PPGW_PTY_SHIM_DIR || path.join(os.tmpdir(), `ppgw-pty-bin-${uid}`)
+    mkdirSync(shimDir, { recursive: true })
+    const helperPath = path.join(shimDir, 'nft-helper.cjs')
+    const wrapperPath = path.join(shimDir, 'nft')
+    writeExecutableIfChanged(helperPath, NFT_HELPER_CJS, 0o644)
+    const wrapperScript = [
+      '#!/bin/sh',
+      'if [ "$(id -u)" = "0" ]; then',
+      '  exec "${PPGW_REAL_NFT_BIN:-/usr/sbin/nft}" "$@"',
+      'fi',
+      `ELECTRON_RUN_AS_NODE=1 exec ${shellSingleQuote(process.execPath)} ${shellSingleQuote(helperPath)} "$@"`,
+      ''
+    ].join('\n')
+    writeExecutableIfChanged(wrapperPath, wrapperScript, 0o755)
+    return shimDir
+  } catch {
+    return null
+  }
+}
+
+export function buildPtyEnv(): NodeJS.ProcessEnv {
   const existingPath = process.env.PATH || ''
-  const mergedPath = existingPath.includes('/usr/sbin')
+  const basePath = existingPath.includes('/usr/sbin')
     ? existingPath
     : existingPath
       ? `${DEFAULT_PATH}:${existingPath}`
       : DEFAULT_PATH
+  const shimDir = ensurePtyShimDir()
+  const mergedPath =
+    shimDir && !basePath.split(':').includes(shimDir) ? `${shimDir}:${basePath}` : basePath
   return {
     ...process.env,
     PATH: mergedPath,

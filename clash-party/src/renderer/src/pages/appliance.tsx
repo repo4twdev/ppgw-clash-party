@@ -19,6 +19,7 @@ import {
   IoCloudUploadOutline,
   IoKeyOutline,
   IoLogOutOutline,
+  IoPowerOutline,
   IoRocketOutline,
   IoTerminalOutline,
   IoTrashBinOutline
@@ -29,6 +30,7 @@ import SettingItem from '@renderer/components/base/base-setting-item'
 import { toast } from '@renderer/components/base/toast'
 import {
   applianceFactoryReset,
+  applianceReboot,
   applianceSetSsh,
   applianceSetWebPassword,
   gatewayApplyConfig,
@@ -48,10 +50,13 @@ import {
 import type { ISystemStatus } from '../../../shared/gateway'
 
 type TermStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
+type RebootModalReason = 'manual' | 'factory_reset' | 'firmware_upgrade'
 
+/* eslint-disable no-control-regex */
 const ANSI_OSC_RE = new RegExp('\\u001b\\][^\\u0007\\u001b]*(?:\\u0007|\\u001b\\\\)', 'g')
 const ANSI_CSI_RE = new RegExp('\\u001b\\[[0-?]*[ -/]*[@-~]', 'g')
 const ANSI_ESC_RE = new RegExp('\\u001b[@-Z\\\\-_]', 'g')
+/* eslint-enable no-control-regex */
 
 function sanitizePtyChunk(raw: string): string {
   return raw
@@ -89,6 +94,10 @@ const AppliancePage: React.FC = () => {
   const [uploadingBackup, setUploadingBackup] = useState(false)
   const [uploadingUpd, setUploadingUpd] = useState(false)
   const [factoryModalOpen, setFactoryModalOpen] = useState(false)
+  const [resettingFactory, setResettingFactory] = useState(false)
+  const [rebootModalOpen, setRebootModalOpen] = useState(false)
+  const [rebootReason, setRebootReason] = useState<RebootModalReason>('manual')
+  const [rebooting, setRebooting] = useState(false)
 
   // Embedded Web Terminal state
   const [termOpen, setTermOpen] = useState(false)
@@ -118,7 +127,7 @@ const AppliancePage: React.FC = () => {
     const timer = window.setInterval(() => {
       void gatewayGetStatus()
         .then((st) => setStatus(st))
-        .catch(() => { })
+        .catch(() => {})
     }, 5000)
     return () => window.clearInterval(timer)
   }, [refreshStatus])
@@ -167,7 +176,7 @@ const AppliancePage: React.FC = () => {
         offOut()
         offExit()
         termSendRef.current = null
-        void ptyClose(sessionId).catch(() => { })
+        void ptyClose(sessionId).catch(() => {})
       }
 
       try {
@@ -177,7 +186,7 @@ const AppliancePage: React.FC = () => {
           return
         }
         termSendRef.current = (input: string) => {
-          void ptyWrite(sessionId, input).catch(() => { })
+          void ptyWrite(sessionId, input).catch(() => {})
         }
         setTermStatus('connected')
         appendOutput('[已连接本地网关终端]\n')
@@ -187,9 +196,7 @@ const AppliancePage: React.FC = () => {
         cleanupSession = null
         if (!cancelled) {
           setTermStatus('error')
-          appendOutput(
-            `\n[终端连接失败: ${err instanceof Error ? err.message : String(err)}]\n`
-          )
+          appendOutput(`\n[终端连接失败: ${err instanceof Error ? err.message : String(err)}]\n`)
         }
       }
     }
@@ -334,7 +341,7 @@ const AppliancePage: React.FC = () => {
   }
 
   const handleLogoutWeb = async (): Promise<void> => {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => { })
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
     window.dispatchEvent(new CustomEvent('ppgw-web-unauthenticated'))
   }
 
@@ -403,6 +410,15 @@ const AppliancePage: React.FC = () => {
     }
   }
 
+  const dockerMode = Boolean(status?.docker_mode || isDockerRuntime())
+  const authDisabled = isWebAuthDisabledRuntime()
+  const webPort = getWebPortRuntime()
+
+  const openRebootModal = (reason: RebootModalReason): void => {
+    setRebootReason(reason)
+    setRebootModalOpen(true)
+  }
+
   const handleUploadUpdFirmware = async (file: File): Promise<void> => {
     setUploadingUpd(true)
     try {
@@ -419,8 +435,14 @@ const AppliancePage: React.FC = () => {
         throw new Error(data.error || `HTTP ${res.status}`)
       }
       toast.success(data.message || '.upd 固件校验通过并已暂存，重启网关后无损切换新底层系统')
+      if (!dockerMode) {
+        openRebootModal('firmware_upgrade')
+      }
     } catch (err) {
-      toast.detailedError(err instanceof Error ? err.message : String(err), '.upd 固件升级包校验失败')
+      toast.detailedError(
+        err instanceof Error ? err.message : String(err),
+        '.upd 固件升级包校验失败'
+      )
     } finally {
       setUploadingUpd(false)
       if (updInputRef.current) updInputRef.current.value = ''
@@ -428,34 +450,51 @@ const AppliancePage: React.FC = () => {
   }
 
   const handleFactoryReset = async (): Promise<void> => {
-    setFactoryModalOpen(false)
+    setResettingFactory(true)
     try {
       const res = await applianceFactoryReset()
+      setFactoryModalOpen(false)
       toast.warning(res.message || '已写入恢复出厂标记，下次启动将清空 OverlayFS 数据层')
+      if (!dockerMode) {
+        window.setTimeout(() => {
+          openRebootModal('factory_reset')
+        }, 150)
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setResettingFactory(false)
     }
   }
 
-  const dockerMode = Boolean(status?.docker_mode || isDockerRuntime())
-  const authDisabled = isWebAuthDisabledRuntime()
-  const webPort = getWebPortRuntime()
+  const handleRebootSystem = async (): Promise<void> => {
+    setRebooting(true)
+    try {
+      const res = await applianceReboot()
+      setRebootModalOpen(false)
+      toast.warning(res.message || '系统正在重启，请等待约 15~30 秒后重新连接')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRebooting(false)
+    }
+  }
   const termQuickCmds = dockerMode
     ? [
-      { label: '监听端口状态', cmd: 'ss -tunlp 2>/dev/null || netstat -tunlp\n' },
-      {
-        label: '测试 SOCKS5 (:7890)',
-        cmd: 'curl -sv --socks5-hostname 127.0.0.1:7890 http://cp.cloudflare.com/generate_204\n'
-      },
-      { label: '容器网络与 DNS', cmd: 'ip -br addr; cat /etc/resolv.conf\n' },
-      { label: '查看 /data 磁盘用量', cmd: 'ls -lh /data; df -h /data\n' }
-    ]
+        { label: '监听端口状态', cmd: 'ss -tunlp 2>/dev/null || netstat -tunlp\n' },
+        {
+          label: '测试 SOCKS5 (:7890)',
+          cmd: 'curl -sv --socks5-hostname 127.0.0.1:7890 http://cp.cloudflare.com/generate_204\n'
+        },
+        { label: '容器网络与 DNS', cmd: 'ip -br addr; cat /etc/resolv.conf\n' },
+        { label: '查看 /data 磁盘用量', cmd: 'ls -lh /data; df -h /data\n' }
+      ]
     : [
-      { label: '查看网卡与 IP', cmd: 'ip -br addr\n' },
-      { label: '查看 nftables 规则表', cmd: 'nft list table ip ppgw\n' },
-      { label: '查看策略路由', cmd: 'ip rule show; ip route show table 100\n' },
-      { label: '监听端口状态', cmd: 'ss -tunlp\n' }
-    ]
+        { label: '查看网卡与 IP', cmd: 'ip -br addr\n' },
+        { label: '查看 nftables 规则表', cmd: 'nft list table ip ppgw\n' },
+        { label: '查看策略路由', cmd: 'ip rule show; ip route show table 100\n' },
+        { label: '监听端口状态', cmd: 'ss -tunlp\n' }
+      ]
 
   return (
     <BasePage
@@ -467,6 +506,17 @@ const AppliancePage: React.FC = () => {
               ? `Docker 代理版 ${status?.version || '0.1.0'} · ${status?.kernel || 'Linux'}`
               : `固件版本 ${status?.version || '0.1.0'} · Kernel ${status?.kernel || 'Debian 12'}`}
           </Chip>
+          {!dockerMode && (
+            <Button
+              size="sm"
+              color="warning"
+              variant="flat"
+              onPress={() => openRebootModal('manual')}
+              startContent={<IoPowerOutline className="text-base" />}
+            >
+              重启系统
+            </Button>
+          )}
           {isBrowserMode && !authDisabled && (
             <Button
               size="sm"
@@ -489,7 +539,10 @@ const AppliancePage: React.FC = () => {
             登录鉴权。若需重新启用密码保护，请移除该环境变量并重建容器。
           </div>
         )}
-        <SettingItem title="管理界面允许访问的源 IP 网段 (admin_cidr，留空允许局域网全网段)" divider>
+        <SettingItem
+          title="管理界面允许访问的源 IP 网段 (admin_cidr，留空允许局域网全网段)"
+          divider
+        >
           <div className="flex items-center gap-2">
             <Input
               size="sm"
@@ -712,18 +765,18 @@ const AppliancePage: React.FC = () => {
           <h3 className="text-sm font-bold">
             {dockerMode
               ? '三、全量数据备份恢复 & 容器重置'
-              : '四、一键全量备份恢复 & .upd 固件无损升级'}
+              : '四、一键全量备份恢复、.upd 固件无损升级与系统控制'}
           </h3>
           <p className="text-xs text-foreground-500">
-            {dockerMode
-              ? '全量备份包含 Mihomo 订阅节点、覆写规则、代理配置以及 Web 管理密码与 ACL（打包自 /data 持久化卷），可用于容器迁移或灾备恢复。'
-              : (
-                <>
-                  全量备份包含 Mihomo 订阅节点、覆写规则、网关 <code>ppgw.ini</code>、物理网口与静态 IP
-                  配置。<code>.upd</code> 固件升级采用 SquashFS 原子只读替换技术，升级底层内核/Sniffbox/Clash
-                  Party 时 100% 保留您的全部数据。
-                </>
-              )}
+            {dockerMode ? (
+              '全量备份包含 Mihomo 订阅节点、覆写规则、代理配置以及 Web 管理密码与 ACL（打包自 /data 持久化卷），可用于容器迁移或灾备恢复。'
+            ) : (
+              <>
+                全量备份包含 Mihomo 订阅节点、覆写规则、网关 <code>ppgw.ini</code>、物理网口与静态
+                IP 配置。<code>.upd</code> 固件升级采用 SquashFS
+                原子只读替换技术，升级底层内核/Sniffbox/Clash Party 时 100% 保留您的全部数据。
+              </>
+            )}
           </p>
 
           <input
@@ -784,6 +837,18 @@ const AppliancePage: React.FC = () => {
 
             <Divider orientation="vertical" className="h-6 mx-1 hidden sm:block" />
 
+            {!dockerMode && (
+              <Button
+                size="sm"
+                color="warning"
+                variant="flat"
+                onPress={() => openRebootModal('manual')}
+                startContent={<IoPowerOutline className="text-base" />}
+              >
+                重启系统
+              </Button>
+            )}
+
             <Button
               size="sm"
               color="danger"
@@ -808,21 +873,66 @@ const AppliancePage: React.FC = () => {
                 <p className="text-sm text-foreground-600">
                   {dockerMode
                     ? '该操作会清空容器 /data 目录下的订阅节点、Web 密码、ACL 与自定义规则，并重新初始化默认 SOCKS/HTTP (:7890) 代理配置，建议操作前先导出全量备份。'
-                    : '恢复出厂设置将在下次启动时自动清空 OverlayFS 数据读写层（包括所有导入的机场订阅、Web 密码、固定 IP 与自定义规则），网关将回到初始首次开机 DHCP 状态。建议操作前先导出全量备份。'}
+                    : '恢复出厂设置将写入重置标记，并在重启系统时自动清空 OverlayFS 数据读写层（包括所有导入的机场订阅、Web 密码、固定 IP 与自定义规则），使网关回到初始首次开机 DHCP 状态。建议操作前先导出全量备份。'}
                 </p>
               </ModalBody>
               <ModalFooter>
-                <Button variant="light" onPress={onClose}>
+                <Button variant="light" isDisabled={resettingFactory} onPress={onClose}>
                   取消
                 </Button>
-                <Button color="danger" onPress={handleFactoryReset}>
-                  {dockerMode ? '确认清空并重置' : '确认标记恢复出厂'}
+                <Button color="danger" isLoading={resettingFactory} onPress={handleFactoryReset}>
+                  {dockerMode ? '确认清空并重置' : '确认恢复出厂设置'}
                 </Button>
               </ModalFooter>
             </>
           )}
         </ModalContent>
       </Modal>
+
+      {!dockerMode && (
+        <Modal isOpen={rebootModalOpen} onOpenChange={setRebootModalOpen}>
+          <ModalContent>
+            {(onClose) => (
+              <>
+                <ModalHeader
+                  className={rebootReason === 'factory_reset' ? 'text-danger' : 'text-warning'}
+                >
+                  {rebootReason === 'factory_reset'
+                    ? '恢复出厂已就绪，确认立即重启系统？'
+                    : rebootReason === 'firmware_upgrade'
+                      ? '固件升级包已就绪，确认立即重启系统？'
+                      : '确认立即重启网关系统？'}
+                </ModalHeader>
+                <ModalBody>
+                  <p className="text-sm text-foreground-600">
+                    {rebootReason === 'factory_reset'
+                      ? '已成功写入恢复出厂标记（/data/.factory-reset）。立即重启系统将清空 OverlayFS 数据读写层（包括机场订阅、Web 密码、固定 IP 与自定义规则）并恢复至初始 DHCP 状态，期间局域网代理与管理界面将短暂中断约 15~30 秒。'
+                      : rebootReason === 'firmware_upgrade'
+                        ? '.upd 固件包已通过 SHA-256 校验并暂存。立即重启系统将原子切换至新版本底层固件并完整保留您的所有配置数据，期间局域网代理与管理界面将短暂中断约 15~30 秒。'
+                        : '重启网关系统期间，局域网透明代理、DNS 解析与 Web 管理界面将短暂中断约 15~30 秒（若已暂存固件升级或标记恢复出厂，将在本次启动时一并生效）。'}
+                  </p>
+                </ModalBody>
+                <ModalFooter>
+                  <Button variant="light" isDisabled={rebooting} onPress={onClose}>
+                    {rebootReason === 'manual' ? '取消' : '稍后手动重启'}
+                  </Button>
+                  <Button
+                    color={rebootReason === 'factory_reset' ? 'danger' : 'warning'}
+                    isLoading={rebooting}
+                    onPress={handleRebootSystem}
+                  >
+                    {rebootReason === 'factory_reset'
+                      ? '立即重启并恢复出厂'
+                      : rebootReason === 'firmware_upgrade'
+                        ? '立即重启完成升级'
+                        : '确认立即重启'}
+                  </Button>
+                </ModalFooter>
+              </>
+            )}
+          </ModalContent>
+        </Modal>
+      )}
     </BasePage>
   )
 }

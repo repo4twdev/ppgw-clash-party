@@ -15,6 +15,7 @@ import {
   agentGetGatewayConfig,
   agentGetNetworkConfig,
   agentGetStatus,
+  agentReboot,
   agentResetNetworkDhcp,
   isDockerMode
 } from './agentClient'
@@ -147,4 +148,8 @@ export async function applianceSetWebPassword(
 
 export async function applianceFactoryReset(): Promise<IApplyResult> {
   return await agentFactoryReset()
+}
+
+export async function applianceReboot(): Promise<IApplyResult> {
+  return await agentReboot()
 }

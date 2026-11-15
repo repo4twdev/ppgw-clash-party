@@ -3,6 +3,7 @@ import { fileURLToPath } from 'url'
 import {
   applianceFactoryReset,
   applianceGetAuthStatus,
+  applianceReboot,
   applianceSetSsh,
   applianceSetWebPassword,
   gatewayApplyConfig,
@@ -13,13 +14,7 @@ import {
   sysnetResetDhcp
 } from '../gateway'
 import { DEFAULT_SIDER_ORDER } from '../../shared/appConfig'
-import {
-  getActiveWebServerPort,
-  ptyClose,
-  ptyStart,
-  ptyWrite,
-  startWebServer
-} from './index'
+import { getActiveWebServerPort, ptyClose, ptyStart, ptyWrite, startWebServer } from './index'
 
 const moduleDir =
   typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url))
@@ -67,7 +62,8 @@ const standaloneHandlers: Record<string, (...args: unknown[]) => Promise<unknown
   applianceGetAuthStatus: () => applianceGetAuthStatus(),
   applianceSetWebPassword: (cur, next) =>
     applianceSetWebPassword(String(cur || ''), String(next || '')),
-  applianceFactoryReset: () => applianceFactoryReset()
+  applianceFactoryReset: () => applianceFactoryReset(),
+  applianceReboot: () => applianceReboot()
 }
 
 async function main(): Promise<void> {

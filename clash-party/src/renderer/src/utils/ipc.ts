@@ -266,6 +266,7 @@ interface IpcApi {
   applianceGetAuthStatus: () => Promise<IWebAuthStatus>
   applianceSetWebPassword: (currentPassword: string, newPassword: string) => Promise<IApplyResult>
   applianceFactoryReset: () => Promise<IApplyResult>
+  applianceReboot: () => Promise<IApplyResult>
   getKioskInternalToken: () => Promise<string>
   getWebServerPort: () => Promise<number>
   ptyStart: (sessionId: string) => Promise<{ ok: boolean }>
@@ -467,6 +468,7 @@ export const {
   applianceGetAuthStatus,
   applianceSetWebPassword,
   applianceFactoryReset,
+  applianceReboot,
   getKioskInternalToken,
   getWebServerPort,
   ptyStart,

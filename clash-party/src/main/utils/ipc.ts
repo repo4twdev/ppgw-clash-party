@@ -157,15 +157,10 @@ import {
   refreshLocalSource,
   removeLocalSource
 } from '../local/service'
-import { getImageDataURL } from './image'
-import { get as httpGet } from './chromeRequest'
-import { getAppInfo } from './app-info'
-import { logDir, rulePath } from './dirs'
-import { installMihomoCore, getGitHubTags, clearVersionCache } from './github'
-import { atomicWriteFile } from './safeFile'
 import {
   applianceFactoryReset,
   applianceGetAuthStatus,
+  applianceReboot,
   applianceSetSsh,
   applianceSetWebPassword,
   gatewayApplyConfig,
@@ -183,6 +178,12 @@ import {
   ptyWrite,
   setElectronPtyEventSink
 } from '../webserver'
+import { getImageDataURL } from './image'
+import { get as httpGet } from './chromeRequest'
+import { getAppInfo } from './app-info'
+import { logDir, rulePath } from './dirs'
+import { installMihomoCore, getGitHubTags, clearVersionCache } from './github'
+import { atomicWriteFile } from './safeFile'
 
 setElectronPtyEventSink((channel, payload) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -452,6 +453,7 @@ const asyncHandlers: Record<string, AsyncFn> = {
   applianceGetAuthStatus,
   applianceSetWebPassword,
   applianceFactoryReset,
+  applianceReboot,
   ptyStart,
   ptyWrite,
   ptyClose

@@ -291,6 +291,7 @@ echo "[4/6] Applying appliance overlay configs, HDMI Console TUI & initramfs hoo
 cp -r --preserve=mode,timestamps,links "${BUILDER_DIR}/overlay/." "${ROOTFS_DIR}/"
 chown 0:0 "${ROOTFS_DIR}" "${ROOTFS_DIR}/etc" "${ROOTFS_DIR}/usr"
 chmod 0755 \
+  "${ROOTFS_DIR}/usr/local/bin/nft" \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-net-bootstrap" \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-emergency-reset" \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-console-tui" \
@@ -333,6 +334,15 @@ for corebin in /opt/clash-party/resources/sidecar/mihomo-smart /opt/clash-party/
     setcap 'cap_net_bind_service,cap_net_admin,cap_net_raw=+ep' "${corebin}" || true
   fi
 done
+
+if [[ -e /usr/sbin/nft ]]; then
+  nft_real="$(readlink -f /usr/sbin/nft)"
+  if [[ -n "${nft_real}" && -f "${nft_real}" ]]; then
+    chown root:ppgw-admin "${nft_real}"
+    chmod 0750 "${nft_real}"
+    setcap 'cap_net_admin,cap_net_raw=+ep' "${nft_real}" || true
+  fi
+fi
 
 # Prune non-gateway kernel subsystems (audio, webcam/TV, Wi-Fi, Bluetooth, InfiniBand, discrete gaming GPUs)
 for kdir in /lib/modules/*; do

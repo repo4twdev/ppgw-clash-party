@@ -366,5 +366,53 @@ describe('Docker Proxy Edition backend behavior', () => {
       const { agentImportBackup } = await import('./agentClient')
       await expect(agentImportBackup(evilBuf)).rejects.toThrow(/Unsafe path/)
     })
+
+    it('supports applianceReboot over sb-agent /v1/reboot in appliance mode and blocks host reboot in Docker mode', async () => {
+      process.env.PPGW_DOCKER = '1'
+      const { applianceReboot } = await import('./index')
+      await expect(applianceReboot()).rejects.toThrow(/Docker/)
+
+      delete process.env.PPGW_DOCKER
+      const missingSock = path.join(tempRoot, 'nonexistent-agent.sock')
+      const prevSock = process.env.PPGW_AGENT_SOCK
+      process.env.PPGW_AGENT_SOCK = missingSock
+
+      const http = await import('http')
+      const liveSock = path.join(tempRoot, 'live-agent.sock')
+      let rebootCalled = 0
+      const srv = http.createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/v1/reboot') {
+          rebootCalled += 1
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              ok: true,
+              reload_type: 'reboot',
+              message: '系统正在重启，请等待约 15~30 秒后重新连接'
+            })
+          )
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise<void>((resolve) => srv.listen(liveSock, resolve))
+
+      try {
+        const fallbackRes = await applianceReboot()
+        expect(fallbackRes.ok).toBe(true)
+        expect(fallbackRes.reload_type).toBe('reboot')
+
+        process.env.PPGW_AGENT_SOCK = liveSock
+        const liveRes = await applianceReboot()
+        expect(liveRes.ok).toBe(true)
+        expect(liveRes.reload_type).toBe('reboot')
+        expect(rebootCalled).toBe(1)
+      } finally {
+        await new Promise<void>((resolve) => srv.close(() => resolve()))
+        if (prevSock === undefined) delete process.env.PPGW_AGENT_SOCK
+        else process.env.PPGW_AGENT_SOCK = prevSock
+      }
+    })
   })
 })

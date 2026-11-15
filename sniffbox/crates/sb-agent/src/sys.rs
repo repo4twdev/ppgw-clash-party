@@ -1,7 +1,8 @@
 // PPGW x Clash Party Gateway Edition — Privileged System Operations & Sandbox Engine
 
 use crate::model::{
-    ApplyResult, GatewayConfig, NetworkConfig, NicInfo, ServiceStates, SshRequest, SystemStatus,
+    ApplyResult, GatewayConfig, NetworkConfig, NftablesResponse, NicInfo, ServiceStates,
+    SshRequest, SystemStatus,
 };
 use crate::render::{render_networkd_files, render_nftables, render_ppgw_ini};
 use flate2::Compression;
@@ -629,9 +630,7 @@ impl AgentEnv {
         let marker = self.resolve_path("/data/.factory-reset");
         atomic_write(&marker, b"1\n")?;
 
-        if !self.dry_run {
-            let _ = Command::new("systemctl").arg("reboot").status();
-        } else {
+        if self.dry_run {
             // In dry-run/sandbox mode, also reset configs to defaults immediately so tests can verify
             let _ = fs::remove_file(self.gateway_json_path());
             let _ = fs::remove_file(self.network_json_path());
@@ -640,9 +639,147 @@ impl AgentEnv {
         Ok(ApplyResult {
             ok: true,
             reload_type: "factory_reset".into(),
-            message: "Factory reset scheduled; rebooting appliance".into(),
+            message: "已写入恢复出厂标记，重启系统后将自动清空 OverlayFS 数据层并恢复初始状态".into(),
         })
     }
+
+    pub fn reboot(&self) -> Result<ApplyResult, String> {
+        if !self.dry_run {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                let status = Command::new("systemctl").arg("reboot").status();
+                if !matches!(status, Ok(s) if s.success()) {
+                    let _ = Command::new("/sbin/reboot").status();
+                }
+            });
+        }
+
+        Ok(ApplyResult {
+            ok: true,
+            reload_type: "reboot".into(),
+            message: "系统正在重启，请等待约 15~30 秒后重新连接".into(),
+        })
+    }
+
+    pub fn query_nftables(&self, raw_args: &[String]) -> Result<NftablesResponse, String> {
+        let args = validate_readonly_nft_args(raw_args)?;
+        if self.dry_run {
+            let stdout = fs::read_to_string(self.nftables_conf_path())
+                .unwrap_or_else(|_| "# dry-run: no /etc/ppgw/nftables.conf rendered yet\n".into());
+            return Ok(NftablesResponse {
+                ok: true,
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            });
+        }
+
+        let nft_bin = if Path::new("/usr/sbin/nft").exists() {
+            "/usr/sbin/nft"
+        } else {
+            "nft"
+        };
+        let out = Command::new(nft_bin)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("failed to execute {nft_bin}: {e}"))?;
+        let exit_code = out.status.code().unwrap_or(1);
+        Ok(NftablesResponse {
+            ok: out.status.success(),
+            exit_code,
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+pub fn validate_readonly_nft_args(raw_args: &[String]) -> Result<Vec<String>, String> {
+    if raw_args.is_empty() {
+        return Ok(vec!["list".into(), "ruleset".into()]);
+    }
+    if raw_args.len() > 16 {
+        return Err("too many nft arguments".into());
+    }
+
+    let mut validated = Vec::with_capacity(raw_args.len());
+    let mut non_flag_tokens: Vec<&str> = Vec::new();
+    let mut info_only_flag = false;
+
+    for arg in raw_args {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains([';', '\n', '\r', '\0']) {
+            return Err(format!("forbidden character in nft argument {trimmed:?}"));
+        }
+
+        if non_flag_tokens.is_empty() && trimmed.starts_with('-') {
+            if trimmed.starts_with("--") {
+                match trimmed {
+                    "--handle"
+                    | "--numeric"
+                    | "--stateless"
+                    | "--terse"
+                    | "--json"
+                    | "--numeric-priority"
+                    | "--numeric-protocol"
+                    | "--numeric-time"
+                    | "--reversedns"
+                    | "--guid"
+                    | "--service" => {}
+                    "--version" | "--help" => {
+                        info_only_flag = true;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "disallowed nft option {trimmed:?} (only read-only list options are permitted)"
+                        ));
+                    }
+                }
+            } else {
+                let flags = &trimmed[1..];
+                if flags.is_empty() {
+                    return Err("invalid bare '-' nft argument".into());
+                }
+                for ch in flags.chars() {
+                    match ch {
+                        'a' | 'n' | 's' | 't' | 'j' | 'y' | 'p' | 'T' | 'N' | 'u' | 'S' => {}
+                        'v' | 'h' => {
+                            info_only_flag = true;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "disallowed nft short flag '-{ch}' (only read-only list flags are permitted)"
+                            ));
+                        }
+                    }
+                }
+            }
+            validated.push(trimmed.to_string());
+        } else {
+            non_flag_tokens.push(trimmed);
+            validated.push(trimmed.to_string());
+        }
+    }
+
+    if non_flag_tokens.is_empty() {
+        if info_only_flag {
+            return Ok(validated);
+        }
+        validated.push("list".into());
+        validated.push("ruleset".into());
+        return Ok(validated);
+    }
+
+    if non_flag_tokens[0] != "list" {
+        return Err(format!(
+            "only read-only 'nft list ...' queries are allowed via sb-agent (got {:?})",
+            non_flag_tokens[0]
+        ));
+    }
+
+    Ok(validated)
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -1084,5 +1221,50 @@ mod tests {
         assert_eq!(res_back.reload_type, "cold_restart");
         assert!(!env2.sniffbox_disabled_marker_path().exists());
         assert!(env2.running_snapshot_path().is_file());
+    }
+
+    #[test]
+    fn reboot_factory_reset_and_nftables_readonly_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = AgentEnv {
+            root_dir: tmp.path().to_path_buf(),
+            dry_run: true,
+        };
+        env.apply_gateway(GatewayConfig::default()).unwrap();
+
+        assert_eq!(
+            validate_readonly_nft_args(&[]).unwrap(),
+            vec!["list".to_string(), "ruleset".to_string()]
+        );
+        assert_eq!(
+            validate_readonly_nft_args(&[
+                "-an".into(),
+                "list".into(),
+                "table".into(),
+                "ip".into(),
+                "ppgw".into()
+            ])
+            .unwrap(),
+            vec!["-an", "list", "table", "ip", "ppgw"]
+        );
+        assert!(validate_readonly_nft_args(&["flush".into(), "ruleset".into()]).is_err());
+        assert!(validate_readonly_nft_args(&["-f".into(), "/etc/ppgw/nftables.conf".into()]).is_err());
+        assert!(validate_readonly_nft_args(&["list".into(), "table;flush".into()]).is_err());
+
+        let nft_res = env
+            .query_nftables(&["list".into(), "table".into(), "ip".into(), "ppgw".into()])
+            .unwrap();
+        assert!(nft_res.ok);
+        assert_eq!(nft_res.exit_code, 0);
+        assert!(nft_res.stdout.contains("table ip ppgw"));
+
+        let fr_res = env.factory_reset().unwrap();
+        assert!(fr_res.ok);
+        assert_eq!(fr_res.reload_type, "factory_reset");
+        assert!(env.resolve_path("/data/.factory-reset").is_file());
+
+        let rb_res = env.reboot().unwrap();
+        assert!(rb_res.ok);
+        assert_eq!(rb_res.reload_type, "reboot");
     }
 }

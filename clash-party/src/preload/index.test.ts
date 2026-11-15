@@ -20,8 +20,13 @@ it('allows the Linux application lookup through the renderer and preload bridge'
   vi.stubGlobal('window', { electron: api })
   const info = { name: 'Browser', icon: 'data:image/png;base64,aWNvbg==' }
   invoke.mockResolvedValue(info)
-  const { getAppInfo } = await import('../renderer/src/utils/ipc')
+  const { applianceReboot, getAppInfo } = await import('../renderer/src/utils/ipc')
   const metadata = { processPath: '/opt/browser' } as IMihomoConnectionDetail['metadata']
   await expect(getAppInfo(metadata)).resolves.toEqual(info)
   expect(invoke).toHaveBeenCalledWith('getAppInfo', metadata)
+
+  const rebootRes = { ok: true, reload_type: 'reboot', message: 'rebooting' }
+  invoke.mockResolvedValueOnce(rebootRes)
+  await expect(applianceReboot()).resolves.toEqual(rebootRes)
+  expect(invoke).toHaveBeenCalledWith('applianceReboot')
 })

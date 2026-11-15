@@ -193,6 +193,7 @@ const validInvokeChannels = [
   'applianceGetAuthStatus',
   'applianceSetWebPassword',
   'applianceFactoryReset',
+  'applianceReboot',
   'getKioskInternalToken',
   'getWebServerPort',
   'ptyStart',

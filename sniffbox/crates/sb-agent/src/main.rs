@@ -4,7 +4,7 @@ pub mod model;
 pub mod render;
 pub mod sys;
 
-use crate::model::{GatewayConfig, NetworkConfig, SshRequest};
+use crate::model::{GatewayConfig, NetworkConfig, NftablesRequest, SshRequest};
 use crate::sys::AgentEnv;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -350,6 +350,29 @@ fn dispatch(env: &AgentEnv, method: &str, path: &str, body: &[u8]) -> HttpRespon
             Ok(res) => HttpResponse::json(200, &res),
             Err(e) => HttpResponse::err(500, e),
         },
+        ("POST", "/v1/reboot") => match env.reboot() {
+            Ok(res) => HttpResponse::json(200, &res),
+            Err(e) => HttpResponse::err(500, e),
+        },
+        ("GET", "/v1/nftables") => match env.query_nftables(&[]) {
+            Ok(res) => HttpResponse::json(200, &res),
+            Err(e) => HttpResponse::err(400, e),
+        },
+        ("POST", "/v1/nftables") => {
+            let parsed = if body.is_empty() {
+                Ok(NftablesRequest::default())
+            } else {
+                serde_json::from_slice::<NftablesRequest>(body)
+                    .map_err(|e| format!("invalid NftablesRequest JSON: {e}"))
+            };
+            match parsed {
+                Ok(req) => match env.query_nftables(&req.args) {
+                    Ok(res) => HttpResponse::json(200, &res),
+                    Err(e) => HttpResponse::err(400, e),
+                },
+                Err(e) => HttpResponse::err(400, e),
+            }
+        }
         _ => HttpResponse::err(404, format!("unknown endpoint: {method} {path}")),
     }
 }
@@ -448,6 +471,38 @@ mod tests {
         let (code, gz) = unix_req(&sock, "GET", "/v1/backup/export", b"").await;
         assert_eq!(code, 200);
         assert!(gz.len() > 32);
+
+        // Read-only nftables inspection & mutating command rejection
+        let (code, nft_body) = unix_req(
+            &sock,
+            "POST",
+            "/v1/nftables",
+            br#"{"args":["list","table","ip","ppgw"]}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let nft_json: serde_json::Value = serde_json::from_slice(&nft_body).unwrap();
+        assert_eq!(nft_json["ok"], true);
+        assert_eq!(nft_json["exit_code"], 0);
+
+        let (code, _) = unix_req(
+            &sock,
+            "POST",
+            "/v1/nftables",
+            br#"{"args":["flush","ruleset"]}"#,
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        // Factory reset & reboot endpoints
+        let (code, _) = unix_req(&sock, "POST", "/v1/factory-reset", b"").await;
+        assert_eq!(code, 200);
+        assert!(env.resolve_path("/data/.factory-reset").is_file());
+
+        let (code, rb_body) = unix_req(&sock, "POST", "/v1/reboot", b"").await;
+        assert_eq!(code, 200);
+        let rb_json: serde_json::Value = serde_json::from_slice(&rb_body).unwrap();
+        assert_eq!(rb_json["reload_type"], "reboot");
 
         let _ = tx.send(true);
         let _ = srv.await;
