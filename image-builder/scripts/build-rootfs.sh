@@ -120,7 +120,7 @@ apt-get install -y --no-install-recommends \
   systemd systemd-sysv udev dbus kmod busybox \
   iproute2 nftables iputils-ping curl jq libstdc++6 openssh-server \
   cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
-  __KERNEL_PKG__ initramfs-tools
+  __KERNEL_PKG__ initramfs-tools zstd
 
 groupadd -f -g 7890 mihomo
 groupadd -f ppgw-admin
@@ -139,9 +139,9 @@ else
 apt-get update
 apt-get install -y --no-install-recommends \
   systemd systemd-sysv udev dbus kmod busybox \
-  iproute2 nftables iputils-ping curl jq openssh-server \
+  iproute2 nftables iputils-ping curl jq libstdc++6 openssh-server \
   cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
-  __KERNEL_PKG__ initramfs-tools \
+  __KERNEL_PKG__ initramfs-tools zstd \
   xserver-xorg-core xserver-xorg-input-libinput xserver-xorg-video-fbdev xserver-xorg-video-vesa \
   x11-xserver-utils x11-utils lightdm lightdm-gtk-greeter openbox unclutter \
   libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 libasound2 libgbm1 libdrm2 \
@@ -194,7 +194,7 @@ PRC
 
   echo "[2/6] Installing kernel, systemd-networkd, nftables & ${EDITION} runtime deps..."
   echo "ppgw-gateway" > "${ROOTFS_DIR}/etc/hostname"
-  chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive /bin/bash -eux <<<"${BASE_INSTALL_SCRIPT}"
+  chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive INITRD=No /bin/bash -eux <<<"${BASE_INSTALL_SCRIPT}"
 
   if [[ "${USE_CACHE}" == "1" ]]; then
     umount -lf "${ROOTFS_DIR}/var/cache/apt/archives" 2>/dev/null || true
@@ -346,11 +346,6 @@ fi
 
 rm -f "${ROOTFS_DIR}/usr/sbin/policy-rc.d"
 
-# Ensure zstd binary is present inside the rootfs for COMPRESS=zstd in initramfs-tools
-if [[ ! -x "${ROOTFS_DIR}/usr/bin/zstd" && -x /usr/bin/zstd ]]; then
-  install -Dm755 /usr/bin/zstd "${ROOTFS_DIR}/usr/bin/zstd"
-fi
-
 chroot "${ROOTFS_DIR}" env DEBIAN_FRONTEND=noninteractive EDITION="${EDITION}" /bin/bash -eux <<'EOS'
 if [[ "${EDITION}" == "kiosk" ]]; then
   echo "/opt/clash-party" > /etc/ld.so.conf.d/clash-party.conf
@@ -362,6 +357,18 @@ if [[ "${EDITION}" == "kiosk" ]]; then
   done
 else
   ldconfig
+fi
+
+for bin in /usr/local/bin/sniffbox /usr/local/bin/sb-agent; do
+  if ! ldd_out="$(ldd -r "${bin}" 2>&1)" || grep -Eq "not found|undefined symbol" <<<"${ldd_out}"; then
+    echo "error: ${bin} failed Debian 12 dynamic link check:" >&2
+    echo "${ldd_out}" >&2
+    exit 1
+  fi
+done
+/usr/local/bin/sniffbox --version
+if [[ "${EDITION}" == "web" ]]; then
+  /opt/clash-party/node --version
 fi
 
 for corebin in /opt/clash-party/resources/sidecar/mihomo-smart /opt/clash-party/resources/sidecar/mihomo /opt/clash-party/resources/sidecar/mihomo-alpha; do
@@ -415,7 +422,7 @@ done
 
 systemctl enable ppgw-agent.service ppgw-sniffbox.service ppgw-clash-headless.service
 systemctl mask systemd-networkd-wait-online.service e2scrub_reap.service e2scrub_all.timer apt-daily.timer apt-daily-upgrade.timer || true
-update-initramfs -u -k all
+update-initramfs -c -k all
 INITRD_CHECK="$(ls -1 /boot/initrd.img-* | sort -V | tail -n1)"
 INITRD_FILES="$(lsinitramfs "${INITRD_CHECK}")"
 grep -q "scripts/local-bottom/ppgw-overlay" <<<"${INITRD_FILES}"

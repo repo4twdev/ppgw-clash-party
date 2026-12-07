@@ -26,15 +26,18 @@ jobs:
   build-rust:
     name: Build Rust Data Plane (sniffbox & sb-agent)
     runs-on: ubuntu-24.04
+    container:
+      image: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable toolchain & protobuf compiler
+      - name: Install native build dependencies & sync Rust toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler pkg-config libssl-dev
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build clang libclang-dev protobuf-compiler pkg-config libssl-dev binutils
+          rm -rf /var/lib/apt/lists/*
+          cd sniffbox && rustc -vV
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -45,11 +48,20 @@ jobs:
         run: |
           cargo test -p sb-dns -p sb-ppgw -p sb-web -p sb-agent
 
-      - name: Build release binaries
+      - name: Build release binaries & verify Debian 12 ABI
         working-directory: sniffbox
         run: |
           cargo build --release --bin sniffbox --bin sb-agent
           strip target/release/sniffbox target/release/sb-agent
+          ./target/release/sniffbox --version
+          for bin in target/release/sniffbox target/release/sb-agent; do
+            ldd -r "${bin}"
+            if objdump -T "${bin}" | grep -Eq 'GLIBC_2\.(3[7-9]|[4-9][0-9])|GLIBCXX_3\.4\.(3[1-9]|[4-9][0-9])'; then
+              echo "error: ${bin} requires glibc/libstdc++ symbols newer than Debian 12 Bookworm" >&2
+              objdump -T "${bin}" | grep -Eo '(GLIBC|GLIBCXX)_[0-9.]+' | sort -Vu >&2
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:
