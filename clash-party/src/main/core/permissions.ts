@@ -5,7 +5,7 @@ import { existsSync } from 'fs'
 import path from 'path'
 import { app, dialog, ipcMain } from 'electron'
 import { getAppConfig, getControledMihomoConfig, patchControledMihomoConfig } from '../config'
-import { mihomoCorePath, mihomoCoreDir } from '../utils/dirs'
+import { mihomoCorePath, mihomoCoreDir, userMihomoCoreDir } from '../utils/dirs'
 import { managerLogger } from '../utils/logger'
 import { checkAutoRun, enableAutoRun } from '../sys/autoRun'
 import i18next from '../../shared/i18n'
@@ -15,7 +15,7 @@ const execPromise = promisify(exec)
 const execFilePromise = promisify(execFile)
 
 // 内核名称白名单
-const ALLOWED_CORES = ['mihomo', 'mihomo-alpha', 'mihomo-smart'] as const
+const ALLOWED_CORES = ['mihomo', 'mihomo-alpha', 'mihomo-smart', 'mihomo-specific'] as const
 type AllowedCore = (typeof ALLOWED_CORES)[number]
 type StopCoreBeforeAdminRestart = (force?: boolean) => Promise<void>
 
@@ -40,9 +40,14 @@ export function validateCorePath(corePath: string): void {
   }
 
   const normalizedPath = path.normalize(path.resolve(corePath))
-  const expectedDir = path.normalize(path.resolve(mihomoCoreDir()))
+  const expectedDirs = [mihomoCoreDir(), userMihomoCoreDir()].map((dir) =>
+    path.normalize(path.resolve(dir))
+  )
 
-  if (!normalizedPath.startsWith(expectedDir + path.sep) && normalizedPath !== expectedDir) {
+  const isInExpectedDir = expectedDirs.some(
+    (dir) => normalizedPath.startsWith(dir + path.sep) || normalizedPath === dir
+  )
+  if (!isInExpectedDir) {
     throw new Error('Invalid core path: not in expected directory')
   }
 }
@@ -128,8 +133,8 @@ export async function checkHighPrivilegeCore(): Promise<boolean> {
 async function checkHighPrivilegeMihomoProcess(): Promise<boolean> {
   const mihomoExecutables =
     process.platform === 'win32'
-      ? ['mihomo.exe', 'mihomo-alpha.exe', 'mihomo-smart.exe']
-      : ['mihomo', 'mihomo-alpha', 'mihomo-smart']
+      ? ['mihomo.exe', 'mihomo-alpha.exe', 'mihomo-smart.exe', 'mihomo-specific.exe']
+      : ['mihomo', 'mihomo-alpha', 'mihomo-smart', 'mihomo-specific']
 
   try {
     if (process.platform === 'win32') {

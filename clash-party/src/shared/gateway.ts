@@ -1,4 +1,5 @@
 export type GatewayTopology = 'static_route' | 'standalone'
+export type SniffboxBackend = 'mihomo' | 'tessera'
 export type CfProxyMode = 'yes' | 'no' | 'both'
 export type CfProtocolMode = 'auto' | 'quic' | 'http2'
 export type NetworkMode = 'single' | 'bridge'
@@ -7,6 +8,12 @@ export type Ipv6Mode = 'disabled' | 'slaac' | 'dhcpv6' | 'static'
 
 export interface IGatewayConfig {
   sniffbox_enable: boolean
+  sniffbox_backend: SniffboxBackend
+  tessera_target: string
+  tessera_enable: boolean
+  tessera_mihomo_node: boolean
+  tessera_socks_port: number
+  tessera_web_port: number
   topology: GatewayTopology
   cn_dns: string
   direct_domains: string[]
@@ -33,6 +40,15 @@ export interface IGatewayConfig {
   clash_web_password_hash: string
 }
 
+export interface IExtraUplinkConfig {
+  name: string
+  interface: string
+  ipv4_address: string
+  ipv4_gateway: string
+  route_table: number
+  fwmark: number
+}
+
 export interface INetworkConfig {
   mode: NetworkMode
   primary_nic: string
@@ -41,6 +57,8 @@ export interface INetworkConfig {
   ipv4_address: string
   ipv4_gateway: string
   ipv4_dns: string[]
+  extra_ipv4_addresses: string[]
+  extra_uplinks: IExtraUplinkConfig[]
   ipv6_mode: Ipv6Mode
   ipv6_address: string
   ipv6_gateway: string
@@ -65,6 +83,8 @@ export interface INicInfo {
 export interface IServiceStates {
   sniffbox_running: boolean
   mihomo_running: boolean
+  tessera_running: boolean
+  tessera_installed: boolean
   ssh_enabled: boolean
   ssh_running: boolean
 }
@@ -83,6 +103,8 @@ export interface ISystemStatus {
   services: IServiceStates
   gateway: IGatewayConfig
   network: INetworkConfig
+  tessera_decoders?: string[]
+  tessera_groups?: string[]
   dry_run: boolean
   docker_mode?: boolean
 }
@@ -111,6 +133,12 @@ export interface IWebAuthStatus {
 
 export const DEFAULT_GATEWAY_CONFIG: IGatewayConfig = {
   sniffbox_enable: true,
+  sniffbox_backend: 'mihomo',
+  tessera_target: '',
+  tessera_enable: false,
+  tessera_mihomo_node: true,
+  tessera_socks_port: 10800,
+  tessera_web_port: 19090,
   topology: 'static_route',
   cn_dns: '223.5.5.5:53',
   direct_domains: [],
@@ -145,6 +173,8 @@ export const DEFAULT_NETWORK_CONFIG: INetworkConfig = {
   ipv4_address: '',
   ipv4_gateway: '',
   ipv4_dns: ['223.5.5.5', '119.29.29.29'],
+  extra_ipv4_addresses: [],
+  extra_uplinks: [],
   ipv6_mode: 'disabled',
   ipv6_address: '',
   ipv6_gateway: '',

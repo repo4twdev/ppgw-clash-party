@@ -37,6 +37,15 @@ function hasMihomoTproxyProfileChanged(prev: IGatewayConfig, next: IGatewayConfi
   )
 }
 
+function hasTesseraMihomoImpactChanged(prev: IGatewayConfig, next: IGatewayConfig): boolean {
+  return (
+    prev.tessera_enable !== next.tessera_enable ||
+    prev.tessera_mihomo_node !== next.tessera_mihomo_node ||
+    prev.tessera_socks_port !== next.tessera_socks_port ||
+    prev.sniffbox_backend !== next.sniffbox_backend
+  )
+}
+
 export async function gatewayGetStatus(): Promise<ISystemStatus> {
   return await agentGetStatus()
 }
@@ -109,11 +118,18 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
   }
 
   if (!nextSb) {
-    if (hasMihomoTproxyProfileChanged(current, merged)) {
+    if (
+      hasMihomoTproxyProfileChanged(current, merged) ||
+      hasTesseraMihomoImpactChanged(current, merged)
+    ) {
       await restartCore(true)
     }
-  } else if (current.dns_burn !== merged.dns_burn || current.ex_dns !== merged.ex_dns) {
-    await restartCore(false)
+  } else if (
+    current.dns_burn !== merged.dns_burn ||
+    current.ex_dns !== merged.ex_dns ||
+    hasTesseraMihomoImpactChanged(current, merged)
+  ) {
+    await restartCore(hasTesseraMihomoImpactChanged(current, merged))
   }
   return res
 }

@@ -21,6 +21,7 @@ const TrafficPage = createPreloadablePage(() => import('@renderer/pages/traffic'
 const GatewayPage = createPreloadablePage(() => import('@renderer/pages/gateway'))
 const SysnetPage = createPreloadablePage(() => import('@renderer/pages/sysnet'))
 const SbWebPage = createPreloadablePage(() => import('@renderer/pages/sbweb'))
+const TesseraPage = createPreloadablePage(() => import('@renderer/pages/tessera'))
 const AppliancePage = createPreloadablePage(() => import('@renderer/pages/appliance'))
 
 export const NetworkPageComponent = NetworkPage.Page
@@ -42,6 +43,7 @@ export const Traffic = TrafficPage.Page
 export const Gateway = GatewayPage.Page
 export const Sysnet = SysnetPage.Page
 export const SbWeb = SbWebPage.Page
+export const Tessera = TesseraPage.Page
 export const Appliance = AppliancePage.Page
 
 // 默认落地页立即预加载，避免首屏等待 chunk 下载。
@@ -51,6 +53,7 @@ void GatewayPage.preload().catch(() => {})
 const remainingPageLoaders: Array<() => Promise<unknown>> = [
   SysnetPage.preload,
   SbWebPage.preload,
+  TesseraPage.preload,
   AppliancePage.preload,
   SettingsPage.preload,
   ProfilesPage.preload,

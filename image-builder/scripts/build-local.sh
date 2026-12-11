@@ -58,6 +58,19 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
+    -v|--version)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires a version argument" >&2
+        exit 1
+      fi
+      VERSION="${2#v}"
+      shift 2
+      ;;
+    --version=*)
+      VERSION="${1#*=}"
+      VERSION="${VERSION#v}"
+      shift
+      ;;
     -e|--edition)
       if [[ $# -lt 2 ]]; then
         echo "error: $1 requires an edition argument (kiosk, hdmi, or web)" >&2
@@ -215,6 +228,12 @@ EOF
     ppgw-rust-builder \
     /bin/bash -euc '
       git config --global --add safe.directory /workspace
+      if ! rustc -vV >/dev/null 2>&1; then
+        FALLBACK_TC="$(rustup toolchain list | awk "NR==1{print \$1}" | sed "s/ (default)//")"
+        if [[ -n "${FALLBACK_TC}" ]]; then
+          export RUSTUP_TOOLCHAIN="${FALLBACK_TC}"
+        fi
+      fi
       if [[ "${FAST_MODE}" == "1" ]]; then
         export CARGO_PROFILE_RELEASE_LTO=thin
         export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
@@ -249,6 +268,61 @@ EOF
   echo "${RUST_HASH}" > "${STAMP_DIR}/rust-${ARCH}.sha256"
 fi
 
+# 2b. Optional incremental TESSERA client build (auto-detects TESSERA_SRC, ../tessera, or /tmp/tessera)
+TESSERA_HASH="none"
+RESOLVED_TESSERA_SRC="${TESSERA_SRC:-}"
+if [[ -z "${RESOLVED_TESSERA_SRC}" ]]; then
+  if [[ -f "${REPO_ROOT}/../tessera/go.mod" ]]; then
+    RESOLVED_TESSERA_SRC="${REPO_ROOT}/../tessera"
+  elif [[ -f "/tmp/tessera/go.mod" ]]; then
+    RESOLVED_TESSERA_SRC="/tmp/tessera"
+  fi
+fi
+
+if [[ -n "${RESOLVED_TESSERA_SRC}" && -f "${RESOLVED_TESSERA_SRC}/go.mod" ]]; then
+  mkdir -p "${CACHE_DIR}/downloads"
+  TESSERA_OUT="${CACHE_DIR}/downloads/tessera-client-${ARCH}"
+  TESSERA_HASH="$(
+    printf '%s\n' "${ARCH}"
+    cd "${RESOLVED_TESSERA_SRC}"
+    find go.mod go.sum cmd pkg internal -type f -print0 2>/dev/null \
+      | LC_ALL=C sort -z \
+      | xargs -0 sha256sum \
+      | sha256sum \
+      | awk '{print $1}'
+  )"
+  if [[ "${FORCE_REBUILD}" -eq 0 \
+    && -x "${TESSERA_OUT}" \
+    && -f "${STAMP_DIR}/tessera-${ARCH}.sha256" \
+    && "$(cat "${STAMP_DIR}/tessera-${ARCH}.sha256")" == "${TESSERA_HASH}" ]]; then
+    echo "==> [TESSERA] Unchanged (${TESSERA_HASH:0:12}), skipping tessera-client compile."
+  else
+    echo "==> [TESSERA] Building tessera-client (${ARCH}) from ${RESOLVED_TESSERA_SRC}..."
+    docker run --rm \
+      -v "${RESOLVED_TESSERA_SRC}:/src" \
+      -v "${CACHE_DIR}/downloads:/out" \
+      -v ppgw-go-pkg:/go/pkg/mod \
+      -e CGO_ENABLED=0 \
+      -e GOOS=linux \
+      -e GOARCH="${ARCH}" \
+      -e GOPROXY="${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct}" \
+      -e HOST_UID="${HOST_UID}" \
+      -e HOST_GID="${HOST_GID}" \
+      -w /src \
+      golang:1.27-alpine \
+      /bin/sh -euc '
+        for attempt in 1 2 3; do
+          go mod download && break
+          sleep 2
+        done
+        go build -trimpath -ldflags="-s -w" -o "/out/tessera-client-${GOARCH}" ./cmd/tessera-client
+        chmod 0755 "/out/tessera-client-${GOARCH}"
+        chown "${HOST_UID}:${HOST_GID}" "/out/tessera-client-${GOARCH}"
+      '
+    echo "${TESSERA_HASH}" > "${STAMP_DIR}/tessera-${ARCH}.sha256"
+  fi
+fi
+
 # 3. Incremental Clash Party Linux build (kiosk Electron bundle OR web pure-Node bundle)
 CLASH_DEPS_HASH="$(compute_tree_hash clash-party/package.json clash-party/pnpm-lock.yaml)"
 CLASH_HASH="$(printf '%s\n' "${ARCH}" && compute_tree_hash \
@@ -263,6 +337,10 @@ if [[ "${EDITION}" == "web" ]]; then
   if [[ "${FORCE_REBUILD}" -eq 0 \
     && -x "${REPO_ROOT}/clash-party/dist/linux-web/node" \
     && -f "${REPO_ROOT}/clash-party/dist/linux-web/out/main/headless-server.cjs" \
+    && -x "${REPO_ROOT}/clash-party/dist/linux-web/resources/sidecar/mihomo" \
+    && ! -L "${REPO_ROOT}/clash-party/dist/linux-web/resources/sidecar/mihomo" \
+    && -x "${REPO_ROOT}/clash-party/dist/linux-web/resources/sidecar/mihomo-smart" \
+    && ! -L "${REPO_ROOT}/clash-party/dist/linux-web/resources/sidecar/mihomo-smart" \
     && -f "${REPO_ROOT}/clash-party/dist/linux-web/resources/files/sub-store.bundle.js" \
     && -f "${REPO_ROOT}/clash-party/dist/linux-web/resources/files/sub-store-frontend/index.html" \
     && -f "${STAMP_DIR}/clash-web-${ARCH}.sha256" \
@@ -296,7 +374,7 @@ if [[ "${EDITION}" == "web" ]]; then
           pnpm install --ignore-scripts --no-frozen-lockfile
         fi
 
-        if [[ ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
+        if [[ ! -x extra/sidecar/mihomo || ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
           node scripts/prepare.mjs "--${NPM_ARCH}"
         elif [[ ! -f extra/files/sub-store.bundle.js || ! -f extra/files/sub-store-frontend/index.html ]]; then
           node scripts/prepare.mjs --substore-only "--${NPM_ARCH}"
@@ -315,10 +393,9 @@ if [[ "${EDITION}" == "web" ]]; then
         chmod 0755 dist/linux-web/node
         cp -r out/main dist/linux-web/out/main
         cp -r out/renderer dist/linux-web/out/renderer
+        cp -f extra/sidecar/mihomo dist/linux-web/resources/sidecar/mihomo
         cp -f extra/sidecar/mihomo-smart dist/linux-web/resources/sidecar/mihomo-smart
-        chmod 0755 dist/linux-web/resources/sidecar/mihomo-smart
-        ln -sfn mihomo-smart dist/linux-web/resources/sidecar/mihomo
-        ln -sfn mihomo-smart dist/linux-web/resources/sidecar/mihomo-alpha
+        chmod 0755 dist/linux-web/resources/sidecar/mihomo dist/linux-web/resources/sidecar/mihomo-smart
         cp -r extra/files/. dist/linux-web/resources/files/
         chown -R "${HOST_UID}:${HOST_GID}" node_modules extra out dist 2>/dev/null || true
       '
@@ -328,6 +405,10 @@ if [[ "${EDITION}" == "web" ]]; then
 else
   if [[ "${FORCE_REBUILD}" -eq 0 \
     && -x "${REPO_ROOT}/clash-party/dist/linux-unpacked/mihomo-party" \
+    && -x "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/sidecar/mihomo" \
+    && ! -L "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/sidecar/mihomo" \
+    && -x "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/sidecar/mihomo-smart" \
+    && ! -L "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/sidecar/mihomo-smart" \
     && -f "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/files/sub-store.bundle.js" \
     && -f "${REPO_ROOT}/clash-party/dist/linux-unpacked/resources/files/sub-store-frontend/index.html" \
     && -f "${STAMP_DIR}/clash-${ARCH}.sha256" \
@@ -364,7 +445,7 @@ else
           pnpm run ensure:electron
         fi
 
-        if [[ ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
+        if [[ ! -x extra/sidecar/mihomo || ! -x extra/sidecar/mihomo-smart || ! -f extra/files/Model.bin ]]; then
           node scripts/prepare.mjs "--${NPM_ARCH}"
         elif [[ ! -f extra/files/sub-store.bundle.js || ! -f extra/files/sub-store-frontend/index.html ]]; then
           node scripts/prepare.mjs --substore-only "--${NPM_ARCH}"
@@ -387,7 +468,7 @@ fi
 
 # 4. Incremental Rootfs SquashFS + Multi/Single Format Disk Packaging
 OVERLAY_HASH="$(compute_tree_hash sniffbox/webroot image-builder/overlay image-builder/scripts/build-rootfs.sh)"
-ROOTFS_COMBINED_HASH="$(printf '%s\n%s\n%s\n%s\n%s\n' "${EDITION}" "${ARCH}" "${RUST_HASH}" "${CLASH_HASH}" "${OVERLAY_HASH}" | sha256sum | awk '{print $1}')"
+ROOTFS_COMBINED_HASH="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' "${EDITION}" "${ARCH}" "${RUST_HASH}" "${TESSERA_HASH}" "${CLASH_HASH}" "${OVERLAY_HASH}" | sha256sum | awk '{print $1}')"
 
 if [[ "${EDITION}" == "web" ]]; then
   SQFS_FILE="${OUT_DIR}/rootfs-web.squashfs"
@@ -415,6 +496,9 @@ fi
 SQFS_LVL=12
 [[ "${FAST_MODE}" -eq 1 ]] && SQFS_LVL=6
 
+REQUIRE_TESSERA_FLAG=0
+[[ "${TESSERA_HASH}" != "none" ]] && REQUIRE_TESSERA_FLAG=1
+
 docker run --rm --privileged \
   -v /dev:/dev \
   -v "${REPO_ROOT}:/workspace" \
@@ -427,6 +511,7 @@ docker run --rm --privileged \
   -e USE_CACHE=1 \
   -e SQUASHFS_LEVEL="${SQFS_LVL}" \
   -e SKIP_ROOTFS="${SKIP_ROOTFS}" \
+  -e REQUIRE_TESSERA="${REQUIRE_TESSERA_FLAG}" \
   -e HOST_UID="${HOST_UID}" \
   -e HOST_GID="${HOST_GID}" \
   -w /workspace \

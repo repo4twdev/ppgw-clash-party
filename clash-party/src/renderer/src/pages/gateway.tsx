@@ -31,7 +31,8 @@ import {
   type CfProtocolMode,
   type CfProxyMode,
   type IGatewayConfig,
-  type ISystemStatus
+  type ISystemStatus,
+  type SniffboxBackend
 } from '../../../shared/gateway'
 
 const GatewayPage: React.FC = () => {
@@ -80,6 +81,8 @@ const GatewayPage: React.FC = () => {
   const requiresColdRestart = useMemo(() => {
     return (
       form.sniffbox_enable !== savedConfig.sniffbox_enable ||
+      form.sniffbox_backend !== savedConfig.sniffbox_backend ||
+      form.tessera_socks_port !== savedConfig.tessera_socks_port ||
       form.fake_cidr.trim() !== savedConfig.fake_cidr.trim() ||
       form.udp_enable !== savedConfig.udp_enable ||
       form.udp_max_sessions !== savedConfig.udp_max_sessions ||
@@ -238,12 +241,41 @@ const GatewayPage: React.FC = () => {
                       ? `Mihomo TPROXY: ${status?.services.mihomo_running ? '运行中 (:53 / :1081)' : '初始化中'}`
                       : `Mihomo 沙盒: ${status?.services.mihomo_running ? '已连接 (:1080)' : '初始化中'}`}
                   </Chip>
+                  <Chip
+                    size="sm"
+                    color={
+                      !savedConfig.tessera_enable
+                        ? 'default'
+                        : status?.services.tessera_running
+                          ? 'success'
+                          : 'warning'
+                    }
+                    variant="flat"
+                  >
+                    TESSERA:{' '}
+                    {!savedConfig.tessera_enable
+                      ? '已停用'
+                      : status?.services.tessera_running
+                        ? `运行中 (:${savedConfig.tessera_socks_port})`
+                        : '待命'}
+                  </Chip>
                 </div>
                 <p className="text-xs text-foreground-500 mt-0.5">
                   {savedConfig.sniffbox_enable === false ? (
                     <>
                       当前由 Mihomo 原生接管 <code>:53</code> DNS 与 <code>127.0.0.1:1081</code>{' '}
                       TPROXY，完整保留局域网客户端真实源 IP（支持 <code>SRC-IP-CIDR</code> 规则分流）
+                    </>
+                  ) : savedConfig.sniffbox_backend === 'tessera' ? (
+                    <>
+                      Sniffbox 出口直连本地 TESSERA <code>127.0.0.1:{savedConfig.tessera_socks_port}</code>{' '}
+                      {savedConfig.tessera_target ? (
+                        <>
+                          (严格锁定目标: <code>{savedConfig.tessera_target}</code>，离线不串机)
+                        </>
+                      ) : (
+                        <>(全局智能路由，由 TESSERA 自动分流与故障转移)</>
+                      )}
                     </>
                   ) : (
                     <>
@@ -288,6 +320,101 @@ const GatewayPage: React.FC = () => {
               onValueChange={(v) => setForm({ ...form, sniffbox_enable: v })}
             />
           </div>
+
+          {form.sniffbox_enable !== false && (
+            <>
+              <Divider />
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-semibold">Sniffbox 出口上游后端</div>
+                  <p className="text-xs text-foreground-500 mt-0.5">
+                    {form.sniffbox_backend === 'tessera'
+                      ? '直连 TESSERA SOCKS5：绕过 Clash 规则分流，直接交由 TESSERA 多路径/RLNC 调度出口（会自动启用 TESSERA 服务）。'
+                      : '默认经 Mihomo Smart 分流；若在「TESSERA 隧道」启用服务，也可将 TESSERA 作为单个 SOCKS5 节点交给 Clash 规则调度。'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <Select
+                    size="sm"
+                    className="w-60"
+                    selectedKeys={[form.sniffbox_backend || 'mihomo']}
+                    onSelectionChange={(keys) => {
+                      const val = Array.from(keys)[0] as SniffboxBackend | undefined
+                      if (!val) return
+                      setForm({
+                        ...form,
+                        sniffbox_backend: val,
+                        ...(val === 'tessera' ? { tessera_enable: true } : {})
+                      })
+                    }}
+                  >
+                    <SelectItem key="mihomo">Mihomo Smart (127.0.0.1:1080)</SelectItem>
+                    <SelectItem key="tessera">
+                      {`TESSERA 直通 (127.0.0.1:${form.tessera_socks_port || 10800})`}
+                    </SelectItem>
+                  </Select>
+                  <Button size="sm" variant="flat" onPress={() => navigate('/tessera')}>
+                    配置 TESSERA
+                  </Button>
+                </div>
+              </div>
+
+              {form.sniffbox_backend === 'tessera' && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <div>
+                    <div className="text-sm font-semibold">TESSERA 目标解码机 / 策略池</div>
+                    <p className="text-xs text-foreground-500 mt-0.5">
+                      {form.tessera_target
+                        ? `已固定锁定「${form.tessera_target}」：仅使用该解码机（或解码机组）内部多路径 RLNC 传输，离线时严格断路不串机。`
+                        : '默认走 TESSERA 全局路由引擎（按 domain_rules、大流量卸载与备用链自动故障转移）。'}
+                    </p>
+                  </div>
+                  <Select
+                    size="sm"
+                    aria-label="TESSERA 目标解码机"
+                    className="w-72 shrink-0"
+                    selectedKeys={[form.tessera_target || '__auto__']}
+                    onSelectionChange={(keys) => {
+                      const val = String(Array.from(keys)[0] || '__auto__')
+                      setForm({
+                        ...form,
+                        tessera_target: val === '__auto__' ? '' : val
+                      })
+                    }}
+                  >
+                    {[
+                      {
+                        key: '__auto__',
+                        label: '全局智能路由 (自动分流 + 故障转移)'
+                      },
+                      ...(status?.tessera_decoders || []).map((dec) => ({
+                        key: dec,
+                        label: `解码机: ${dec} (严格锁定)`
+                      })),
+                      ...(status?.tessera_groups || [])
+                        .filter((grp) => !(status?.tessera_decoders || []).includes(grp))
+                        .map((grp) => ({
+                          key: grp,
+                          label: `解码机组: ${grp} (组内调度)`
+                        })),
+                      ...(form.tessera_target &&
+                      !(status?.tessera_decoders || []).includes(form.tessera_target) &&
+                      !(status?.tessera_groups || []).includes(form.tessera_target)
+                        ? [
+                            {
+                              key: form.tessera_target,
+                              label: `指定目标: ${form.tessera_target}`
+                            }
+                          ]
+                        : [])
+                    ].map((opt) => (
+                      <SelectItem key={opt.key}>{opt.label}</SelectItem>
+                    ))}
+                  </Select>
+                </div>
+              )}
+            </>
+          )}
         </CardBody>
       </Card>
 

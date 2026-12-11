@@ -36,6 +36,7 @@ const smartOnly =
   process.env.PPGW_SMART_ONLY === 'true'
 const substoreOnly = rawArgs.includes('--substore-only')
 const SMART_ONLY_TASKS = new Set([
+  'mihomo',
   'mihomo-smart',
   'smartmodel',
   'mmdb',

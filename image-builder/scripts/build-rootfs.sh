@@ -129,6 +129,8 @@ groupadd -f -g 7844 cfproxy
 groupadd -f -g 7845 cfdirect
 id -u cfproxy >/dev/null 2>&1 || useradd -r -u 7844 -g 7844 -s /usr/sbin/nologin cfproxy
 id -u cfdirect >/dev/null 2>&1 || useradd -r -u 7845 -g 7845 -s /usr/sbin/nologin cfdirect
+groupadd -f -g 7846 tessera
+id -u tessera >/dev/null 2>&1 || useradd -r -u 7846 -g 7846 -s /usr/sbin/nologin tessera
 
 systemctl enable systemd-networkd.service
 systemctl disable ssh.service || true
@@ -154,6 +156,8 @@ groupadd -f -g 7844 cfproxy
 groupadd -f -g 7845 cfdirect
 id -u cfproxy >/dev/null 2>&1 || useradd -r -u 7844 -g 7844 -s /usr/sbin/nologin cfproxy
 id -u cfdirect >/dev/null 2>&1 || useradd -r -u 7845 -g 7845 -s /usr/sbin/nologin cfdirect
+groupadd -f -g 7846 tessera
+id -u tessera >/dev/null 2>&1 || useradd -r -u 7846 -g 7846 -s /usr/sbin/nologin tessera
 
 systemctl enable systemd-networkd.service
 systemctl disable ssh.service || true
@@ -236,10 +240,10 @@ fi
 DL_CACHE="${CACHE_DIR}/downloads"
 [[ "${USE_CACHE}" == "1" ]] && mkdir -p "${DL_CACHE}"
 
-# Ensure Clash Party Smart core (mihomo-smart), LightGBM Model.bin & GeoSite.dat are present.
-# Symlink mihomo & mihomo-alpha -> mihomo-smart to avoid bundling 3x ~60 MiB duplicate Go binaries.
+# Ensure both standard Mihomo core (mihomo) and Smart core (mihomo-smart), LightGBM Model.bin & GeoSite.dat are present as independent binaries.
 mkdir -p "${ROOTFS_DIR}/opt/clash-party/resources/sidecar" "${ROOTFS_DIR}/opt/clash-party/resources/files"
-if [[ ! -x "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" ]]; then
+if [[ -L "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" || ! -x "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" ]]; then
+  rm -f "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
   if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/mihomo-smart-${ARCH}" ]]; then
     cp -f "${DL_CACHE}/mihomo-smart-${ARCH}" "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
   else
@@ -250,8 +254,23 @@ if [[ ! -x "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart" ]]; th
   fi
   chmod 0755 "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-smart"
 fi
-ln -sfn mihomo-smart "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
-ln -sfn mihomo-smart "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-alpha"
+
+if [[ -L "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo" || ! -x "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo" ]]; then
+  rm -f "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
+  if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/mihomo-${ARCH}" ]]; then
+    cp -f "${DL_CACHE}/mihomo-${ARCH}" "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
+  else
+    STABLE_VER="$(curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/latest/download/version.txt" | tr -d '[:space:]')"
+    curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${STABLE_VER}/mihomo-linux-${MIHOMO_ARCH}-${STABLE_VER}.gz" \
+      | gunzip > "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
+    [[ "${USE_CACHE}" == "1" ]] && cp -f "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo" "${DL_CACHE}/mihomo-${ARCH}"
+  fi
+  chmod 0755 "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo"
+fi
+
+if [[ -L "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-alpha" ]]; then
+  rm -f "${ROOTFS_DIR}/opt/clash-party/resources/sidecar/mihomo-alpha"
+fi
 
 if [[ ! -f "${ROOTFS_DIR}/opt/clash-party/resources/files/Model.bin" ]]; then
   if [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/Model.bin" ]]; then
@@ -310,6 +329,19 @@ if [[ ! -x "${ROOTFS_DIR}/usr/bin/cloudflared" ]]; then
   chmod 0755 "${ROOTFS_DIR}/usr/bin/cloudflared"
 fi
 
+TESSERA_SRC_BIN=""
+if [[ -n "${TESSERA_BIN:-}" && -f "${TESSERA_BIN}" ]]; then
+  TESSERA_SRC_BIN="${TESSERA_BIN}"
+elif [[ -f "${DL_CACHE}/tessera-client-${ARCH}" ]]; then
+  TESSERA_SRC_BIN="${DL_CACHE}/tessera-client-${ARCH}"
+fi
+if [[ -n "${TESSERA_SRC_BIN}" ]]; then
+  install -Dm755 "${TESSERA_SRC_BIN}" "${ROOTFS_DIR}/usr/local/bin/tessera-client"
+elif [[ "${REQUIRE_TESSERA:-0}" == "1" ]]; then
+  echo "error: REQUIRE_TESSERA=1 but tessera-client binary not found (set TESSERA_BIN or place ${DL_CACHE}/tessera-client-${ARCH})" >&2
+  exit 1
+fi
+
 if [[ -f "${ROOTFS_DIR}/opt/clash-party/resources/files/geosite.dat" ]]; then
   ln -sfn /opt/clash-party/resources/files/geosite.dat "${ROOTFS_DIR}/etc/ppgw/GeoSite.dat"
 elif [[ "${USE_CACHE}" == "1" && -f "${DL_CACHE}/geosite.dat" ]]; then
@@ -330,6 +362,7 @@ chmod 0755 \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-net-bootstrap" \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-emergency-reset" \
   "${ROOTFS_DIR}/usr/local/bin/ppgw-console-tui" \
+  "${ROOTFS_DIR}/usr/local/bin/ppgw-zram-setup" \
   "${ROOTFS_DIR}/etc/initramfs-tools/hooks/ppgw-tools" \
   "${ROOTFS_DIR}/etc/initramfs-tools/scripts/local-bottom/ppgw-overlay"
 ln -sfn ppgw-console-tui "${ROOTFS_DIR}/usr/local/bin/ppgw-console"
@@ -420,7 +453,12 @@ for kdir in /lib/modules/*; do
   depmod -a "${kver}"
 done
 
-systemctl enable ppgw-agent.service ppgw-sniffbox.service ppgw-clash-headless.service
+mkdir -p /etc/ppgw/tessera
+chown -R tessera:tessera /etc/ppgw/tessera
+chmod 0750 /etc/ppgw/tessera
+printf '# Appliance default upstream DNS (managed by sb-agent)\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n' > /etc/resolv.conf
+
+systemctl enable ppgw-agent.service ppgw-sniffbox.service ppgw-tessera.service ppgw-clash-headless.service ppgw-zram.service
 systemctl mask systemd-networkd-wait-online.service e2scrub_reap.service e2scrub_all.timer apt-daily.timer apt-daily-upgrade.timer || true
 update-initramfs -c -k all
 INITRD_CHECK="$(ls -1 /boot/initrd.img-* | sort -V | tail -n1)"

@@ -296,6 +296,180 @@ describe('Mihomo real-time streams and Web Console event delivery', () => {
 
     expect(mocks.sockets.length).toBe(16)
   })
+
+  it('bounds cached mihomoConnections snapshot size to 500 connections', async () => {
+    const api = await import('./mihomoApi')
+    await api.startMihomoConnections()
+    const connSock = mocks.sockets.find((s) => s.endpoint === '/connections')
+    if (!connSock) throw new Error('Expected connections socket')
+
+    const connections = Array.from({ length: 650 }, (_, idx) => ({
+      id: `conn-${idx}`,
+      upload: idx,
+      download: idx * 2,
+      chains: ['PROXY']
+    }))
+    connSock.onmessage?.({
+      data: JSON.stringify({
+        uploadTotal: 12345,
+        downloadTotal: 67890,
+        connections
+      })
+    })
+
+    const cached = dictFromEntries(getCachedWebEvents()).mihomoConnections?.[0] as {
+      uploadTotal: number
+      downloadTotal: number
+      connections: unknown[]
+    }
+    expect(cached.uploadTotal).toBe(12345)
+    expect(cached.downloadTotal).toBe(67890)
+    expect(cached.connections).toHaveLength(500)
+  })
+
+  it('pauses /logs stream when idle, resumes on subscriber, and rate-limits log bursts', async () => {
+    mocks.mainWindow = null
+    const api = await import('./mihomoApi')
+    await api.startMihomoLogs()
+
+    expect(mocks.sockets.some((s) => s.endpoint.startsWith('/logs'))).toBe(false)
+
+    const receivedLogs: unknown[] = []
+    const unsubscribe = subscribeWebEvents((channel, args) => {
+      if (channel === 'mihomoLogs') {
+        receivedLogs.push(args[0])
+      }
+    })
+
+    await new Promise((r) => setTimeout(r, 30))
+    const logSock = mocks.sockets.find((s) => s.endpoint.startsWith('/logs'))
+    expect(logSock).toBeDefined()
+    if (!logSock) throw new Error('Expected logs socket after subscriber connected')
+
+    for (let i = 0; i < 100; i++) {
+      logSock.onmessage?.({ data: JSON.stringify({ type: 'info', payload: `line-${i}` }) })
+    }
+
+    expect(receivedLogs).toHaveLength(60)
+
+    unsubscribe()
+    expect(logSock.readyState).toBe(3)
+  })
+
+  it('filters /ws/ipc events by subscribed channels and enforces backpressure thresholds', async () => {
+    const {
+      broadcastWebEvent,
+      setCachedWebEvent
+    } = await import('../webserver/eventBus')
+    const {
+      deliverWebEventToClient,
+      WS_EVENT_DROP_BUFFER_BYTES,
+      WS_TERMINATE_BUFFER_BYTES
+    } = await import('../webserver')
+
+    setCachedWebEvent('mihomoTraffic', { up: 10, down: 20 })
+    setCachedWebEvent('mihomoConnections', { uploadTotal: 1, downloadTotal: 2, connections: [] })
+
+    const srv = await startWebServer({
+      port: 0,
+      host: '127.0.0.1',
+      invokeIpc: async () => undefined
+    })
+    const port = (srv.address() as { port: number }).port
+
+    const eventsA: string[] = []
+    const eventsB: string[] = []
+    const clientA = new WebSocket(`ws://127.0.0.1:${port}/ws/ipc`)
+    const clientB = new WebSocket(`ws://127.0.0.1:${port}/ws/ipc`)
+
+    clientA.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as { type?: string; channel?: string }
+      if (msg.type === 'event' && msg.channel) eventsA.push(msg.channel)
+    })
+    clientB.on('message', (raw) => {
+      const msg = JSON.parse(String(raw)) as { type?: string; channel?: string }
+      if (msg.type === 'event' && msg.channel) eventsB.push(msg.channel)
+    })
+
+    await Promise.all([
+      new Promise<void>((resolve, reject) => {
+        clientA.once('open', () => resolve())
+        clientA.once('error', reject)
+      }),
+      new Promise<void>((resolve, reject) => {
+        clientB.once('open', () => resolve())
+        clientB.once('error', reject)
+      })
+    ])
+
+    eventsA.length = 0
+    eventsB.length = 0
+    clientA.send(JSON.stringify({ type: 'subscribe', channels: ['mihomoTraffic'] }))
+    clientB.send(JSON.stringify({ type: 'subscribe', channels: ['mihomoLogs'] }))
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Cached snapshot replay should only contain subscribed channels
+    expect(eventsA).toEqual(['mihomoTraffic'])
+    expect(eventsB).toEqual([])
+
+    eventsA.length = 0
+    eventsB.length = 0
+    broadcastWebEvent('mihomoTraffic', { up: 99, down: 88 })
+    broadcastWebEvent('mihomoLogs', { type: 'info', payload: 'hello' })
+    broadcastWebEvent('mihomoConnections', { uploadTotal: 3, downloadTotal: 4, connections: [] })
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(eventsA).toEqual(['mihomoTraffic'])
+    expect(eventsB).toEqual(['mihomoLogs'])
+
+    clientA.close()
+    clientB.close()
+
+    const sendMock = vi.fn()
+    const terminateMock = vi.fn()
+    deliverWebEventToClient(
+      {
+        readyState: 1,
+        OPEN: 1,
+        bufferedAmount: WS_EVENT_DROP_BUFFER_BYTES + 1,
+        send: sendMock,
+        terminate: terminateMock
+      },
+      'mihomoLogs',
+      [{ type: 'info', payload: 'dropped' }],
+      null
+    )
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(terminateMock).not.toHaveBeenCalled()
+
+    deliverWebEventToClient(
+      {
+        readyState: 1,
+        OPEN: 1,
+        bufferedAmount: WS_EVENT_DROP_BUFFER_BYTES + 1,
+        send: sendMock,
+        terminate: terminateMock
+      },
+      'profileConfigUpdated',
+      [],
+      null
+    )
+    expect(sendMock).toHaveBeenCalledTimes(1)
+
+    deliverWebEventToClient(
+      {
+        readyState: 1,
+        OPEN: 1,
+        bufferedAmount: WS_TERMINATE_BUFFER_BYTES + 1,
+        send: sendMock,
+        terminate: terminateMock
+      },
+      'mihomoTraffic',
+      [{ up: 1, down: 1 }],
+      null
+    )
+    expect(terminateMock).toHaveBeenCalledTimes(1)
+  })
 })
 
 function dictFromEntries(entries: ReadonlyArray<[string, unknown[]]>): Record<string, unknown[]> {

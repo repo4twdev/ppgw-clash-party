@@ -29,9 +29,7 @@ RUN case "${TARGETARCH}" in \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
     && node scripts/prepare.mjs "--${PREPARE_ARCH}" --smart-only \
-    && chmod 0755 extra/sidecar/mihomo-smart \
-    && ln -sfn mihomo-smart extra/sidecar/mihomo \
-    && ln -sfn mihomo-smart extra/sidecar/mihomo-alpha
+    && chmod 0755 extra/sidecar/mihomo extra/sidecar/mihomo-smart
 
 FROM node:24-bookworm-slim AS runtime
 ARG TARGETARCH
@@ -59,15 +57,16 @@ COPY --from=sidecar-fetcher /src/clash-party/extra/files /opt/clash-party/resour
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+    /opt/clash-party/resources/sidecar/mihomo \
     /opt/clash-party/resources/sidecar/mihomo-smart \
-    && ln -sfn mihomo-smart /opt/clash-party/resources/sidecar/mihomo \
-    && ln -sfn mihomo-smart /opt/clash-party/resources/sidecar/mihomo-alpha \
     && mkdir -p /data/auth
 
 ENV PPGW_DOCKER=1 \
     PPGW_WEB_ONLY=true \
     PPGW_DATA_DIR=/data \
     PPGW_WEB_PORT=8080 \
+    PPGW_CORE_GOGC=50 \
+    NODE_OPTIONS=--max-old-space-size=256 \
     NODE_ENV=production \
     TZ=Asia/Shanghai
 

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Skip if swap is already active
+if swapon --show --noheadings 2>/dev/null | grep -q .; then
+  exit 0
+fi
+modprobe zram 2>/dev/null || exit 0
+MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+# 25% of RAM, clamped to [256 MiB, 1024 MiB]
+SIZE_MIB=$(( MEM_KB / 1024 / 4 ))
+[ "$SIZE_MIB" -lt 256 ] && SIZE_MIB=256
+[ "$SIZE_MIB" -gt 1024 ] && SIZE_MIB=1024
+DEV=$(zramctl --find --size "${SIZE_MIB}M" --algorithm zstd 2>/dev/null || zramctl --find --size "${SIZE_MIB}M")
+mkswap "$DEV" >/dev/null
+swapon -p 100 "$DEV"

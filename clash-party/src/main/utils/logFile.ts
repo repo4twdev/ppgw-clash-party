@@ -20,6 +20,11 @@ interface LogFileState {
   size: number | null
 }
 
+const MAX_TRACKED_LOG_FILES = 32
+export const LOG_FLUSH_INTERVAL_MS = 200
+export const LOG_FLUSH_BATCH_BYTES = 64 * 1024
+export const MAX_PENDING_LOG_BYTES = 512 * 1024
+
 const logFileStates = new Map<string, LogFileState>()
 
 let globalMaxLogFileSizeBytes = DEFAULT_MAX_LOG_FILE_SIZE_MB * MB
@@ -31,13 +36,23 @@ export function setCoreLogDisabled(value: boolean): void {
 
 function getLogFileState(filePath: string): LogFileState {
   const existing = logFileStates.get(filePath)
-  if (existing) return existing
+  if (existing) {
+    logFileStates.delete(filePath)
+    logFileStates.set(filePath, existing)
+    return existing
+  }
 
   const created: LogFileState = {
     queue: Promise.resolve(),
     size: null
   }
   logFileStates.set(filePath, created)
+  if (logFileStates.size > MAX_TRACKED_LOG_FILES) {
+    const oldestKey = logFileStates.keys().next().value
+    if (oldestKey !== undefined) {
+      logFileStates.delete(oldestKey)
+    }
+  }
   return created
 }
 
@@ -156,12 +171,88 @@ class CappedLogWritable extends Writable {
   private readonly resolvePath: () => string
   private readonly maxBytes: number
   private readonly canWrite: () => boolean
+  private pending: Array<{ path: string; chunk: Buffer }> = []
+  private pendingBytes = 0
+  private droppedBytes = 0
+  private flushTimer: NodeJS.Timeout | null = null
+  private flushing: Promise<void> | null = null
 
   constructor(filePath: LogFilePath, maxBytes: number, canWrite: () => boolean = () => true) {
     super()
     this.resolvePath = typeof filePath === 'function' ? filePath : (): string => filePath
     this.maxBytes = maxBytes
     this.canWrite = canWrite
+  }
+
+  private clearFlushTimer(): void {
+    if (!this.flushTimer) return
+    clearTimeout(this.flushTimer)
+    this.flushTimer = null
+  }
+
+  private scheduleFlush(delayMs: number): void {
+    if (delayMs <= 0) {
+      this.clearFlushTimer()
+      if (!this.flushing) {
+        void this.flushPending().catch(() => {})
+      }
+      return
+    }
+    if (this.flushTimer || this.flushing) return
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null
+      void this.flushPending().catch(() => {})
+    }, delayMs)
+    this.flushTimer.unref()
+  }
+
+  private async flushPending(): Promise<void> {
+    if (this.flushing) {
+      await this.flushing
+      if (this.pending.length === 0 && this.droppedBytes === 0) return
+    }
+
+    const run = (async (): Promise<void> => {
+      while (this.pending.length > 0 || this.droppedBytes > 0) {
+        const entries = this.pending
+        this.pending = []
+        this.pendingBytes = 0
+
+        const dropped = this.droppedBytes
+        this.droppedBytes = 0
+
+        const grouped = new Map<string, Buffer[]>()
+        let lastPath = ''
+        for (const entry of entries) {
+          lastPath = entry.path
+          const list = grouped.get(entry.path)
+          if (list) list.push(entry.chunk)
+          else grouped.set(entry.path, [entry.chunk])
+        }
+
+        if (dropped > 0) {
+          const noticePath = lastPath || this.resolvePath()
+          const notice = Buffer.from(`\n[LOG] Dropped ${dropped} bytes due to high log rate.\n`)
+          const list = grouped.get(noticePath)
+          if (list) list.push(notice)
+          else grouped.set(noticePath, [notice])
+        }
+
+        for (const [filePath, chunks] of grouped) {
+          const merged = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+          await appendToFileWithLimit(filePath, merged, this.maxBytes)
+        }
+      }
+    })()
+
+    this.flushing = run
+    try {
+      await run
+    } finally {
+      if (this.flushing === run) {
+        this.flushing = null
+      }
+    }
   }
 
   _write(
@@ -174,11 +265,39 @@ class CappedLogWritable extends Writable {
       return
     }
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding)
+    if (buffer.length === 0) {
+      callback()
+      return
+    }
     // 每次写入时重新解析路径，使日志能按当前日期自动轮转（与 app 日志一致）。
-    appendToFileWithLimit(this.resolvePath(), buffer, this.maxBytes).then(
+    const targetPath = this.resolvePath()
+    if (this.pendingBytes + buffer.length > MAX_PENDING_LOG_BYTES) {
+      this.droppedBytes += buffer.length
+      this.scheduleFlush(0)
+      callback()
+      return
+    }
+
+    this.pending.push({ path: targetPath, chunk: buffer })
+    this.pendingBytes += buffer.length
+    this.scheduleFlush(this.pendingBytes >= LOG_FLUSH_BATCH_BYTES ? 0 : LOG_FLUSH_INTERVAL_MS)
+    callback()
+  }
+
+  _final(callback: (error?: Error | null) => void): void {
+    this.clearFlushTimer()
+    this.flushPending().then(
       () => callback(),
       (error) => callback(error as Error)
     )
+  }
+
+  _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    this.clearFlushTimer()
+    this.pending = []
+    this.pendingBytes = 0
+    this.droppedBytes = 0
+    callback(error)
   }
 }
 

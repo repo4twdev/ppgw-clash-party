@@ -41,6 +41,10 @@ function nextBatch(samples: TrafficUsageSample[]): TrafficUsageWriteBatch {
   }
 }
 
+export function isTrafficUsageEnabled(): boolean {
+  return !__LEGACY_BUILD__ && enabled
+}
+
 export function setTrafficUsageEnabled(nextEnabled: boolean): void {
   if (__LEGACY_BUILD__ || enabled === nextEnabled) return
   enabled = nextEnabled

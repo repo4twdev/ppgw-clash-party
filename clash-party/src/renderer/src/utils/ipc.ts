@@ -44,7 +44,7 @@ interface IpcApi {
   mihomoChangeProxy: (group: string, proxy: string) => Promise<IMihomoProxy>
   mihomoUnfixedProxy: (group: string) => Promise<IMihomoProxy>
   mihomoUpgradeGeo: () => Promise<void>
-  mihomoUpgrade: () => Promise<void>
+  mihomoUpgrade: (targetCore?: string) => Promise<IMihomoUpgradeResult>
   mihomoUpgradeUI: () => Promise<void>
   mihomoProxyDelay: (proxy: string, url?: string, provider?: string) => Promise<IMihomoDelay>
   mihomoGroupDelay: (group: string, url?: string) => Promise<IMihomoGroupDelay>

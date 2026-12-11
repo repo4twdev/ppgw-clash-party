@@ -13,10 +13,20 @@ ip rule show | grep -q "fwmark 0x1 lookup 100" || ip rule add fwmark 1 lookup 10
 ip rule show | grep -q "fwmark 0x2 lookup 100" || ip rule add fwmark 2 lookup 100 priority 101
 ip route replace local 0.0.0.0/0 dev lo table 100
 
-mkdir -p /etc/ppgw /etc/systemd/network /data/upgrade /var/lib/ppgw
+mkdir -p /etc/ppgw /etc/ppgw/tessera /etc/systemd/network /data/upgrade /var/lib/ppgw
 chmod 0755 /etc/ppgw /etc/systemd/network 2>/dev/null || true
+chmod 0750 /etc/ppgw/tessera 2>/dev/null || true
+if [[ -f /etc/ppgw/tessera.json && ! -f /etc/ppgw/tessera/client.json ]]; then
+  mv -f /etc/ppgw/tessera.json /etc/ppgw/tessera/client.json 2>/dev/null || true
+fi
+chown -R tessera:tessera /etc/ppgw/tessera 2>/dev/null || true
 chmod 0644 /etc/systemd/network/*.network /etc/systemd/network/*.netdev 2>/dev/null || true
 chown ppgw:mihomo /var/lib/ppgw 2>/dev/null || true
+
+# Ensure /etc/resolv.conf has non-loopback upstream DNS so host daemons (tessera-client) never resolve to FakeIP
+if [[ ! -s /etc/resolv.conf ]] || ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+([^1]|1([^2]|2([^7]|7[^.])))' /etc/resolv.conf 2>/dev/null; then
+  printf '# Bootstrap upstream DNS\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n' > /etc/resolv.conf 2>/dev/null || true
+fi
 
 # Bring physical NICs administratively UP so kernel carrier detection works immediately in VMs/bare-metal
 for dev_path in /sys/class/net/*; do
@@ -33,6 +43,14 @@ if [[ -f /etc/ppgw/gateway.json ]] && grep -Eq '"sniffbox_enable"[[:space:]]*:[[
   chmod 0644 /etc/ppgw/sniffbox_disabled 2>/dev/null || true
 else
   rm -f /etc/ppgw/sniffbox_disabled
+fi
+
+# Sync /etc/ppgw/tessera_enabled marker from gateway.json before ppgw-tessera.service evaluates ConditionPathExists
+if [[ -f /etc/ppgw/gateway.json ]] && grep -Eq '"tessera_enable"[[:space:]]*:[[:space:]]*true' /etc/ppgw/gateway.json; then
+  printf '1\n' > /etc/ppgw/tessera_enabled
+  chmod 0644 /etc/ppgw/tessera_enabled 2>/dev/null || true
+else
+  rm -f /etc/ppgw/tessera_enabled
 fi
 
 # Load persisted nftables table ip ppgw if already generated

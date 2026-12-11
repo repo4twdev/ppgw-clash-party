@@ -37,6 +37,7 @@ import {
   setElectronPtyEventSink
 } from './ptyServer'
 import { checkSbWebHealth, proxySbWebHttp, proxySbWebUpgrade } from './sbWebProxy'
+import { checkTesseraWebHealth, proxyTesseraHttp } from './tesseraWebProxy'
 import {
   checkSubStoreWebHealth,
   createSubStoreAdminApiMiddleware,
@@ -55,24 +56,36 @@ export const KIOSK_INTERNAL_TOKEN = crypto.randomBytes(24).toString('hex')
 
 let cachedAdminCidr = ''
 let cachedAdminCidrAt = 0
+let cachedTesseraWebPort = 19090
+let cachedSniffboxEnable = true
+let cachedTesseraEnable = false
+let cachedTesseraMihomoNode = true
 
 export function invalidateWebAclCache(): void {
   cachedAdminCidrAt = 0
   invalidateSubStoreAclCache()
 }
 
-async function getAdminCidrCached(): Promise<string> {
+async function refreshGatewayWebCacheIfNeeded(): Promise<void> {
   const now = Date.now()
   if (now - cachedAdminCidrAt < 2000) {
-    return cachedAdminCidr
+    return
   }
   try {
     const cfg = await agentGetGatewayConfig()
     cachedAdminCidr = cfg.admin_cidr || ''
+    cachedTesseraWebPort = cfg.tessera_web_port || 19090
+    cachedSniffboxEnable = cfg.sniffbox_enable !== false
+    cachedTesseraEnable = Boolean(cfg.tessera_enable)
+    cachedTesseraMihomoNode = cfg.tessera_mihomo_node !== false
     cachedAdminCidrAt = now
   } catch {
-    // retain previous cached ACL if transient error
+    // retain previous cached ACL & port if transient error
   }
+}
+
+async function getAdminCidrCached(): Promise<string> {
+  await refreshGatewayWebCacheIfNeeded()
   return cachedAdminCidr
 }
 
@@ -117,9 +130,80 @@ export interface StartWebServerOptions {
 
 let activeServer: http.Server | null = null
 let activeWebPort: number | null = null
+let activeHeartbeatTimer: NodeJS.Timeout | null = null
+let activeWssIpc: WebSocketServer | null = null
+let activeWssPty: WebSocketServer | null = null
+
+const WS_HEARTBEAT_INTERVAL_MS = 30_000
+export const WS_EVENT_DROP_BUFFER_BYTES = 512 * 1024
+export const WS_TERMINATE_BUFFER_BYTES = 4 * 1024 * 1024
+const DROPPABLE_STREAM_CHANNELS = new Set([
+  'mihomoLogs',
+  'mihomoConnections',
+  'mihomoTraffic',
+  'mihomoMemory'
+])
+
+export type IpcWebSocket = WebSocket & { isAlive?: boolean }
+
+export function deliverWebEventToClient(
+  ws: Pick<WebSocket, 'readyState' | 'OPEN' | 'bufferedAmount' | 'send' | 'terminate'>,
+  channel: string,
+  args: unknown[],
+  subscribedChannels: Set<string> | null
+): void {
+  if (ws.readyState !== ws.OPEN) return
+  if (subscribedChannels !== null && !subscribedChannels.has(channel)) return
+  if (ws.bufferedAmount > WS_TERMINATE_BUFFER_BYTES) {
+    ws.terminate()
+    return
+  }
+  if (DROPPABLE_STREAM_CHANNELS.has(channel) && ws.bufferedAmount > WS_EVENT_DROP_BUFFER_BYTES) {
+    return
+  }
+  ws.send(JSON.stringify({ type: 'event', channel, args }))
+}
 
 export function getActiveWebServerPort(): number {
   return activeWebPort ?? getDefaultWebPort()
+}
+
+async function getTesseraWebPortSafe(): Promise<number> {
+  await refreshGatewayWebCacheIfNeeded()
+  return cachedTesseraWebPort || 19090
+}
+
+function triggerMihomoReloadAfterTesseraConfigSave(): void {
+  if (!cachedTesseraEnable) return
+  if (cachedSniffboxEnable !== false && !cachedTesseraMihomoNode) return
+  import('../core/manager')
+    .then(({ hasCoreProcess, restartCore }) => {
+      if (hasCoreProcess()) {
+        void restartCore().catch(() => {})
+      }
+    })
+    .catch(() => {})
+}
+
+function createKioskTokenExchangeMiddleware(basePrefix: string) {
+  const normalized = basePrefix.replace(/\/+$/, '')
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (
+      req.method === 'GET' &&
+      typeof req.query.kioskToken === 'string' &&
+      isConstantTimeTokenMatch(req.query.kioskToken, KIOSK_INTERNAL_TOKEN)
+    ) {
+      const sessionToken = createSession()
+      res.setHeader('Set-Cookie', buildSessionSetCookie(sessionToken))
+      const u = new URL(req.originalUrl || `${normalized}/`, 'http://localhost')
+      u.searchParams.delete('kioskToken')
+      const cleanSearch = u.searchParams.toString()
+      const cleanPath = u.pathname === normalized ? `${normalized}/` : u.pathname
+      res.redirect(302, `${cleanPath}${cleanSearch ? `?${cleanSearch}` : ''}`)
+      return
+    }
+    next()
+  }
 }
 
 export async function startWebServer(options: StartWebServerOptions): Promise<http.Server> {
@@ -288,6 +372,23 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
         proxySbWebHttp(req, res)
       }
     )
+
+    // 4a-2. Reverse proxy TESSERA client web UI (/tessera/*) -> loopback 127.0.0.1:<tessera_web_port>
+    app.get('/api/tessera/health', requireAuth, async (_req: Request, res: Response) => {
+      const portOverride = await getTesseraWebPortSafe()
+      const health = await checkTesseraWebHealth(portOverride)
+      res.json(health)
+    })
+
+    app.use('/tessera', createKioskTokenExchangeMiddleware('/tessera'))
+    app.use('/tessera', requireAuth, (req: Request, res: Response) => {
+      proxyTesseraHttp(
+        req,
+        res,
+        cachedTesseraWebPort || 19090,
+        triggerMihomoReloadAfterTesseraConfigSave
+      )
+    })
   }
 
   // 4b. Sub-Store Frontend & Backend reverse proxy (works across Kiosk, Web & Docker)
@@ -296,23 +397,7 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
     res.json(health)
   })
 
-  app.use('/sub-store-frontend', (req: Request, res: Response, next: NextFunction) => {
-    if (
-      req.method === 'GET' &&
-      typeof req.query.kioskToken === 'string' &&
-      isConstantTimeTokenMatch(req.query.kioskToken, KIOSK_INTERNAL_TOKEN)
-    ) {
-      const sessionToken = createSession()
-      res.setHeader('Set-Cookie', buildSessionSetCookie(sessionToken))
-      const u = new URL(req.originalUrl || '/sub-store-frontend/', 'http://localhost')
-      u.searchParams.delete('kioskToken')
-      const cleanSearch = u.searchParams.toString()
-      const cleanPath = u.pathname === '/sub-store-frontend' ? '/sub-store-frontend/' : u.pathname
-      res.redirect(302, `${cleanPath}${cleanSearch ? `?${cleanSearch}` : ''}`)
-      return
-    }
-    next()
-  })
+  app.use('/sub-store-frontend', createKioskTokenExchangeMiddleware('/sub-store-frontend'))
   app.use('/sub-store-frontend', requireAuth, createSubStoreFrontendMiddleware())
   app.use('/sub-store-api', requireAuth, createSubStoreAdminApiMiddleware())
 
@@ -338,22 +423,62 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
   const server = http.createServer(app)
   const wssIpc = new WebSocketServer({ noServer: true })
   const wssPty = new WebSocketServer({ noServer: true })
+  activeWssIpc = wssIpc
+  activeWssPty = wssPty
 
-  wssIpc.on('connection', (ws: WebSocket) => {
-    const unsubscribe = subscribeWebEvents((channel, args) => {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ type: 'event', channel, args }))
+  const heartbeatTimer = setInterval(() => {
+    for (const client of wssIpc.clients) {
+      const ipcClient = client as IpcWebSocket
+      if (ipcClient.isAlive === false || ipcClient.bufferedAmount > WS_TERMINATE_BUFFER_BYTES) {
+        ipcClient.terminate()
+        continue
       }
+      ipcClient.isAlive = false
+      if (ipcClient.readyState === ipcClient.OPEN) {
+        try {
+          ipcClient.ping()
+        } catch {
+          ipcClient.terminate()
+        }
+      }
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS)
+  heartbeatTimer.unref()
+  activeHeartbeatTimer = heartbeatTimer
+
+  wssIpc.on('connection', (rawWs: WebSocket) => {
+    const ws = rawWs as IpcWebSocket
+    ws.isAlive = true
+    let subscribedChannels: Set<string> | null = null
+    let unsubscribed = false
+
+    const unsubscribe = subscribeWebEvents((channel, args) => {
+      deliverWebEventToClient(ws, channel, args, subscribedChannels)
+    })
+
+    const cleanup = (): void => {
+      if (unsubscribed) return
+      unsubscribed = true
+      unsubscribe()
+    }
+
+    ws.on('pong', () => {
+      ws.isAlive = true
     })
 
     for (const [channel, args] of getCachedWebEvents()) {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ type: 'event', channel, args }))
-      }
+      deliverWebEventToClient(ws, channel, args, subscribedChannels)
     }
 
     ws.on('message', async (raw) => {
-      let parsed: { id?: string | number; type?: string; channel?: string; args?: unknown[] }
+      ws.isAlive = true
+      let parsed: {
+        id?: string | number
+        type?: string
+        channel?: string
+        channels?: unknown[]
+        args?: unknown[]
+      }
       try {
         parsed = JSON.parse(String(raw))
       } catch {
@@ -363,6 +488,16 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
       if (parsed.type === 'ping') {
         if (ws.readyState === ws.OPEN) {
           ws.send(JSON.stringify({ type: 'pong', id: parsed.id }))
+        }
+        return
+      }
+
+      if (parsed.type === 'subscribe' && Array.isArray(parsed.channels)) {
+        subscribedChannels = new Set(
+          parsed.channels.filter((channel): channel is string => typeof channel === 'string')
+        )
+        for (const [channel, args] of getCachedWebEvents()) {
+          deliverWebEventToClient(ws, channel, args, subscribedChannels)
         }
         return
       }
@@ -389,9 +524,8 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
       }
     })
 
-    ws.on('close', () => {
-      unsubscribe()
-    })
+    ws.on('close', cleanup)
+    ws.on('error', cleanup)
   })
 
   wssPty.on('connection', (ws: WebSocket) => {
@@ -473,6 +607,24 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
 }
 
 export async function stopWebServer(): Promise<void> {
+  if (activeHeartbeatTimer) {
+    clearInterval(activeHeartbeatTimer)
+    activeHeartbeatTimer = null
+  }
+  if (activeWssIpc) {
+    for (const client of activeWssIpc.clients) {
+      client.terminate()
+    }
+    activeWssIpc.close()
+    activeWssIpc = null
+  }
+  if (activeWssPty) {
+    for (const client of activeWssPty.clients) {
+      client.terminate()
+    }
+    activeWssPty.close()
+    activeWssPty = null
+  }
   if (!activeServer) return
   const srv = activeServer
   activeServer = null

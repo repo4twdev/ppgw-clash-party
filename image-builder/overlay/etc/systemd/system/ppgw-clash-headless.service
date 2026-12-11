@@ -14,6 +14,8 @@ Environment=PPGW_HEADLESS=1
 Environment=PPGW_WEB_PORT=80
 Environment=PPGW_AGENT_SOCK=/run/ppgw-agent.sock
 Environment=PPGW_MIHOMO_SOCK=/tmp/ppgw-mihomo.sock
+Environment=PPGW_CORE_GOGC=50
+Environment=NODE_OPTIONS=--max-old-space-size=256
 WorkingDirectory=/opt/clash-party
 ExecCondition=/bin/sh -c 'if [ ! -x /usr/sbin/lightdm ] || grep -qw "PPGW_HEADLESS=1" /proc/cmdline; then exit 0; fi; i=0; while [ "$i" -lt 25 ]; do [ -S /tmp/.X11-unix/X0 ] && exit 1; systemctl is-active --quiet lightdm.service || break; sleep 1; i=$((i + 1)); done; [ ! -S /tmp/.X11-unix/X0 ]'
 ExecStart=/bin/sh -c 'if [ -x /opt/clash-party/node ] && [ -f /opt/clash-party/out/main/headless-server.cjs ]; then exec /opt/clash-party/node /opt/clash-party/out/main/headless-server.cjs; else exec /opt/clash-party/clash-party --no-sandbox --disable-gpu --disable-software-rasterizer --ozone-platform=headless; fi'

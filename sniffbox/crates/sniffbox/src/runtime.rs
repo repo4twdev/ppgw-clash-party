@@ -633,6 +633,7 @@ impl WebInfo {
             Ok(m) if !m.trim().is_empty() => m.trim().to_string(),
             _ => match self.stat.mode {
                 OutboundMode::Mihomo => "mihomo",
+                OutboundMode::Tessera => "tessera",
                 #[cfg(test)]
                 OutboundMode::DirectTest => "direct",
             }

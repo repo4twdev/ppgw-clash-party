@@ -15,14 +15,17 @@ import {
   ModalHeader,
   Select,
   SelectItem,
-  Switch
+  Switch,
+  Textarea
 } from '@heroui/react'
 import {
+  IoAddOutline,
   IoGitNetworkOutline,
   IoHardwareChipOutline,
   IoMedkitOutline,
   IoRefreshOutline,
-  IoSaveOutline
+  IoSaveOutline,
+  IoTrashOutline
 } from 'react-icons/io5'
 import BasePage from '@renderer/components/base/base-page'
 import SettingCard from '@renderer/components/base/base-setting-card'
@@ -36,6 +39,7 @@ import {
 } from '@renderer/utils/ipc'
 import {
   DEFAULT_NETWORK_CONFIG,
+  type IExtraUplinkConfig,
   type INetworkConfig,
   type Ipv4Mode,
   type Ipv6Mode,
@@ -55,6 +59,7 @@ const SysnetPage: React.FC = () => {
   const [status, setStatus] = useState<ISystemStatus | null>(null)
   const [form, setForm] = useState<INetworkConfig>(DEFAULT_NETWORK_CONFIG)
   const [dnsText, setDnsText] = useState('223.5.5.5, 119.29.29.29')
+  const [extraIpsText, setExtraIpsText] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [resetModalOpen, setResetModalOpen] = useState(false)
@@ -64,8 +69,15 @@ const SysnetPage: React.FC = () => {
     try {
       const [st, netCfg] = await Promise.all([gatewayGetStatus(), sysnetGetConfig()])
       setStatus(st)
-      setForm(netCfg)
-      setDnsText((netCfg.ipv4_dns || []).join(', '))
+      const normalizedNet: INetworkConfig = {
+        ...DEFAULT_NETWORK_CONFIG,
+        ...netCfg,
+        extra_ipv4_addresses: netCfg.extra_ipv4_addresses || [],
+        extra_uplinks: netCfg.extra_uplinks || []
+      }
+      setForm(normalizedNet)
+      setDnsText((normalizedNet.ipv4_dns || []).join(', '))
+      setExtraIpsText((normalizedNet.extra_ipv4_addresses || []).join('\n'))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
@@ -78,6 +90,46 @@ const SysnetPage: React.FC = () => {
   }, [loadAll])
 
   const physicalNics = (status?.nics || []).filter((n) => n.is_physical)
+  const uplinkIfaceChoices = Array.from(
+    new Set([
+      ...(form.mode === 'bridge' ? ['br0'] : []),
+      ...physicalNics.map((n) => n.name),
+      ...(form.extra_uplinks || []).map((u) => u.interface).filter(Boolean)
+    ])
+  )
+
+  const addExtraUplink = (): void => {
+    const usedTables = new Set((form.extra_uplinks || []).map((u) => Number(u.route_table)))
+    let nextTable = 201
+    while (usedTables.has(nextTable) && nextTable <= 250) {
+      nextTable++
+    }
+    const defaultIface =
+      physicalNics.find((n) => n.name !== form.primary_nic)?.name ||
+      physicalNics[0]?.name ||
+      (form.mode === 'bridge' ? 'br0' : 'eth1')
+    const next: IExtraUplinkConfig = {
+      name: `wan-${(form.extra_uplinks || []).length + 1}`,
+      interface: defaultIface,
+      ipv4_address: '',
+      ipv4_gateway: '',
+      route_table: Math.min(nextTable, 250),
+      fwmark: Math.min(nextTable, 250)
+    }
+    setForm({ ...form, extra_uplinks: [...(form.extra_uplinks || []), next] })
+  }
+
+  const updateExtraUplink = (idx: number, patch: Partial<IExtraUplinkConfig>): void => {
+    const list = [...(form.extra_uplinks || [])]
+    list[idx] = { ...list[idx], ...patch }
+    setForm({ ...form, extra_uplinks: list })
+  }
+
+  const removeExtraUplink = (idx: number): void => {
+    const list = [...(form.extra_uplinks || [])]
+    list.splice(idx, 1)
+    setForm({ ...form, extra_uplinks: list })
+  }
 
   const handleSave = async (): Promise<void> => {
     setSaving(true)
@@ -87,7 +139,20 @@ const SysnetPage: React.FC = () => {
         ipv4_dns: dnsText
           .split(',')
           .map((s) => s.trim())
-          .filter(Boolean)
+          .filter(Boolean),
+        extra_ipv4_addresses: extraIpsText
+          .split(/[\n,]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        extra_uplinks: (form.extra_uplinks || []).map((u) => ({
+          ...u,
+          name: u.name.trim(),
+          interface: u.interface.trim(),
+          ipv4_address: u.ipv4_address.trim(),
+          ipv4_gateway: u.ipv4_gateway.trim(),
+          route_table: Number(u.route_table) || 201,
+          fwmark: Number(u.fwmark) || 0
+        }))
       }
       const res = await sysnetApplyConfig(payload)
       toast.success(res.message || '网络与网口配置已写入 systemd-networkd 并重新加载')
@@ -392,6 +457,124 @@ const SysnetPage: React.FC = () => {
           />
         </SettingItem>
       </SettingCard>
+
+      {/* Extra Static IPs & Multi-WAN Policy Routing */}
+      <Card className="m-2">
+        <CardBody className="gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold">
+                多 IP 与多网卡多网关策略路由（适配双宽带 / TESSERA 多出口）
+              </h3>
+              <p className="text-xs text-foreground-500 mt-0.5">
+                支持「单网卡多内网 IP（配合主路由源 IP 分流）」及「多物理网卡 / 多子网独立网关（策略路由表{' '}
+                <code>201~250</code>；表 <code>100</code> 与 fwmark <code>1/2/255</code> 为 TPROXY 保留）」。
+              </p>
+            </div>
+            <Button
+              size="sm"
+              color="primary"
+              variant="flat"
+              startContent={<IoAddOutline className="text-base" />}
+              onPress={addExtraUplink}
+            >
+              添加策略路由出口
+            </Button>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-semibold text-foreground-600">
+              主接口 / br0 附加静态 IPv4 CIDR（每行或逗号分隔，供 TESSERA <code>mode: &quot;local_ip&quot;</code> 使用）
+            </span>
+            <Textarea
+              minRows={2}
+              maxRows={4}
+              placeholder={'192.168.1.51/24\n192.168.1.52/24'}
+              value={extraIpsText}
+              onValueChange={setExtraIpsText}
+            />
+          </div>
+
+          {(form.extra_uplinks || []).length > 0 && (
+            <>
+              <Divider />
+              <div className="space-y-3">
+                {(form.extra_uplinks || []).map((uplink, idx) => (
+                  <div
+                    key={idx}
+                    className="p-3 rounded-xl border border-default-200 bg-content2/40 grid grid-cols-1 md:grid-cols-6 gap-2.5 items-end"
+                  >
+                    <Input
+                      size="sm"
+                      label="出口标签"
+                      placeholder="telecom"
+                      value={uplink.name}
+                      onValueChange={(v) => updateExtraUplink(idx, { name: v })}
+                    />
+                    <Select
+                      size="sm"
+                      label="绑定接口"
+                      selectedKeys={uplink.interface ? [uplink.interface] : []}
+                      onSelectionChange={(keys) => {
+                        const val = String(Array.from(keys)[0] || '')
+                        if (val) updateExtraUplink(idx, { interface: val })
+                      }}
+                    >
+                      {uplinkIfaceChoices.map((name) => (
+                        <SelectItem key={name}>{name}</SelectItem>
+                      ))}
+                    </Select>
+                    <Input
+                      size="sm"
+                      label="静态 IPv4 CIDR"
+                      placeholder="192.168.10.2/24"
+                      value={uplink.ipv4_address}
+                      onValueChange={(v) => updateExtraUplink(idx, { ipv4_address: v })}
+                    />
+                    <Input
+                      size="sm"
+                      label="网关 IPv4 (可选)"
+                      placeholder="192.168.10.1"
+                      value={uplink.ipv4_gateway}
+                      onValueChange={(v) => updateExtraUplink(idx, { ipv4_gateway: v })}
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <Input
+                        size="sm"
+                        type="number"
+                        label="路由表 (201-250)"
+                        value={String(uplink.route_table)}
+                        onValueChange={(v) =>
+                          updateExtraUplink(idx, { route_table: Number(v) || 201 })
+                        }
+                      />
+                      <Input
+                        size="sm"
+                        type="number"
+                        label="fwmark (0/201-250)"
+                        value={String(uplink.fwmark)}
+                        onValueChange={(v) => updateExtraUplink(idx, { fwmark: Number(v) || 0 })}
+                      />
+                    </div>
+                    <div className="flex justify-end">
+                      <Button
+                        size="sm"
+                        color="danger"
+                        variant="flat"
+                        isIconOnly
+                        title="删除该出口"
+                        onPress={() => removeExtraUplink(idx)}
+                      >
+                        <IoTrashOutline className="text-base" />
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </CardBody>
+      </Card>
 
       {/* IPv6 & ULA Settings */}
       <SettingCard title="IPv6 协议栈与局域网 ULA 通告">

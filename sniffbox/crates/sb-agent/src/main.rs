@@ -4,7 +4,7 @@ pub mod model;
 pub mod render;
 pub mod sys;
 
-use crate::model::{GatewayConfig, NetworkConfig, NftablesRequest, SshRequest};
+use crate::model::{CoreCapRequest, GatewayConfig, NetworkConfig, NftablesRequest, SshRequest};
 use crate::sys::AgentEnv;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -90,6 +90,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     env.ensure_dirs()?;
+    if !env.dry_run {
+        env.reconcile_user_core_caps();
+    }
 
     // Ensure initial systemd-networkd DHCP config exists on first boot, or reconcile persisted network config
     if !env.network_json_path().exists() {
@@ -308,6 +311,18 @@ fn dispatch(env: &AgentEnv, method: &str, path: &str, body: &[u8]) -> HttpRespon
         ),
         ("GET", "/v1/status") => HttpResponse::json(200, &env.collect_status()),
         ("GET", "/v1/gateway") => HttpResponse::json(200, &env.load_gateway_config()),
+        ("GET", "/v1/tessera/domains") => {
+            let meta = env.read_tessera_config_summary();
+            HttpResponse::json(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "domains": meta.domains,
+                    "decoders": meta.decoders,
+                    "groups": meta.groups,
+                }),
+            )
+        }
         ("POST", "/v1/gateway/apply") => match serde_json::from_slice::<GatewayConfig>(body) {
             Ok(gw) => match env.apply_gateway(gw) {
                 Ok(res) => HttpResponse::json(200, &res),
@@ -373,6 +388,13 @@ fn dispatch(env: &AgentEnv, method: &str, path: &str, body: &[u8]) -> HttpRespon
                 Err(e) => HttpResponse::err(400, e),
             }
         }
+        ("POST", "/v1/core/grant-caps") => match serde_json::from_slice::<CoreCapRequest>(body) {
+            Ok(req) => match env.grant_user_core_caps(&req.core) {
+                Ok(res) => HttpResponse::json(200, &res),
+                Err(e) => HttpResponse::err(400, e),
+            },
+            Err(e) => HttpResponse::err(400, format!("invalid CoreCapRequest JSON: {e}")),
+        },
         _ => HttpResponse::err(404, format!("unknown endpoint: {method} {path}")),
     }
 }

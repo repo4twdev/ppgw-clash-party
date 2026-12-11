@@ -3,7 +3,11 @@ import { mkdtemp, readFile, rm } from 'fs/promises'
 import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createCoreLogWritableStream, setCoreLogDisabled } from './logFile'
+import {
+  createCoreLogWritableStream,
+  MAX_PENDING_LOG_BYTES,
+  setCoreLogDisabled
+} from './logFile'
 
 describe('log file output', () => {
   let tempDir: string
@@ -65,5 +69,22 @@ describe('log file output', () => {
     await once(stream, 'finish')
 
     await expect(readFile(filePath, 'utf8')).resolves.toBe('beforeafter')
+  })
+
+  it('coalesces burst writes and drops overflow past pending limit without blocking finish', async () => {
+    const filePath = path.join(tempDir, 'burst.log')
+    const stream = createCoreLogWritableStream(filePath)
+    const chunk = `${'x'.repeat(1023)}\n`
+    const totalChunks = Math.ceil((MAX_PENDING_LOG_BYTES + 128 * 1024) / chunk.length)
+
+    for (let i = 0; i < totalChunks; i++) {
+      stream.write(chunk)
+    }
+    stream.end()
+    await once(stream, 'finish')
+
+    const content = await readFile(filePath, 'utf8')
+    expect(content).toContain('[LOG] Dropped')
+    expect(Buffer.byteLength(content, 'utf8')).toBeLessThan(totalChunks * chunk.length)
   })
 })

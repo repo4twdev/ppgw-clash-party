@@ -6,12 +6,42 @@ fn default_true() -> bool {
     true
 }
 
+fn default_sniffbox_backend() -> String {
+    "mihomo".into()
+}
+
+fn default_tessera_socks_port() -> u16 {
+    10800
+}
+
+fn default_tessera_web_port() -> u16 {
+    19090
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GatewayConfig {
     /// Enable Rust sniffbox transparent data plane; when false, Mihomo native TPROXY takes over :53 & :1081
     #[serde(default = "default_true")]
     pub sniffbox_enable: bool,
+    /// Sniffbox upstream backend: "mihomo" (default) or "tessera"
+    #[serde(default = "default_sniffbox_backend")]
+    pub sniffbox_backend: String,
+    /// Optional pinned Tessera decoder or decoder_group name when sniffbox_backend == "tessera" (empty = auto smart routing)
+    #[serde(default)]
+    pub tessera_target: String,
+    /// Enable managed tessera-client daemon (ppgw-tessera.service)
+    #[serde(default)]
+    pub tessera_enable: bool,
+    /// Auto-inject local TESSERA (plus per-decoder TESSERA-<name>) SOCKS5 nodes into Mihomo proxy groups
+    #[serde(default = "default_true")]
+    pub tessera_mihomo_node: bool,
+    /// Local loopback SOCKS5 port for tessera-client (default 10800)
+    #[serde(default = "default_tessera_socks_port")]
+    pub tessera_socks_port: u16,
+    /// Local loopback Web UI port for tessera-client (default 19090)
+    #[serde(default = "default_tessera_web_port")]
+    pub tessera_web_port: u16,
     /// "static_route" (default) or "standalone"
     pub topology: String,
     /// Upstream domestic DNS used in standalone mode (e.g. "223.5.5.5:53")
@@ -61,6 +91,12 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             sniffbox_enable: true,
+            sniffbox_backend: default_sniffbox_backend(),
+            tessera_target: String::new(),
+            tessera_enable: false,
+            tessera_mihomo_node: true,
+            tessera_socks_port: default_tessera_socks_port(),
+            tessera_web_port: default_tessera_web_port(),
             topology: "static_route".into(),
             cn_dns: "223.5.5.5:53".into(),
             direct_domains: Vec::new(),
@@ -94,6 +130,9 @@ impl GatewayConfig {
     /// rather than sending SIGHUP hot-reload.
     pub fn requires_cold_restart(&self, prev: &Self) -> bool {
         self.sniffbox_enable != prev.sniffbox_enable
+            || self.sniffbox_backend.trim() != prev.sniffbox_backend.trim()
+            || self.tessera_target.trim() != prev.tessera_target.trim()
+            || self.tessera_socks_port != prev.tessera_socks_port
             || self.fake_cidr.trim() != prev.fake_cidr.trim()
             || self.udp_max_sessions != prev.udp_max_sessions
             || self.udp_enable != prev.udp_enable
@@ -101,6 +140,27 @@ impl GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        let backend = self.sniffbox_backend.trim();
+        if !matches!(backend, "mihomo" | "tessera") {
+            return Err(format!("invalid sniffbox_backend {:?}", self.sniffbox_backend));
+        }
+        if self.sniffbox_enable && backend == "tessera" && !self.tessera_enable {
+            return Err("tessera_enable must be true when sniffbox_backend is \"tessera\"".into());
+        }
+        let target_trimmed = self.tessera_target.trim();
+        if target_trimmed.len() > 128 || target_trimmed.chars().any(|c| c.is_control()) {
+            return Err(format!("invalid tessera_target {:?}", self.tessera_target));
+        }
+        const RESERVED_PORTS: &[u16] = &[53, 80, 1079, 1080, 1081, 1082, 17880];
+        if self.tessera_socks_port < 1024 || RESERVED_PORTS.contains(&self.tessera_socks_port) {
+            return Err(format!("invalid tessera_socks_port {}", self.tessera_socks_port));
+        }
+        if self.tessera_web_port < 1024 || RESERVED_PORTS.contains(&self.tessera_web_port) {
+            return Err(format!("invalid tessera_web_port {}", self.tessera_web_port));
+        }
+        if self.tessera_socks_port == self.tessera_web_port {
+            return Err("tessera_socks_port and tessera_web_port must be different".into());
+        }
         let cidr: ipnet::Ipv4Net = self
             .fake_cidr
             .trim()
@@ -135,6 +195,23 @@ impl GatewayConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ExtraUplinkConfig {
+    /// Human-readable label e.g. "telecom", "unicom"
+    pub name: String,
+    /// Target network interface e.g. "eth1" or "br0"
+    pub interface: String,
+    /// Static IPv4 CIDR e.g. "192.168.10.2/24"
+    pub ipv4_address: String,
+    /// Optional gateway IPv4 e.g. "192.168.10.1"
+    pub ipv4_gateway: String,
+    /// Dedicated policy routing table ID (201..=250; table 100 is reserved for TPROXY)
+    pub route_table: u32,
+    /// Optional fwmark (0 = none, or 201..=250; marks 1/2/255 are reserved for TPROXY/Mihomo)
+    pub fwmark: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct NetworkConfig {
@@ -152,6 +229,10 @@ pub struct NetworkConfig {
     pub ipv4_gateway: String,
     /// Upstream DNS servers for host OS resolution
     pub ipv4_dns: Vec<String>,
+    /// Additional static IPv4 CIDRs attached to the primary interface / br0 (for dual-WAN router PBR / Tessera local_ip)
+    pub extra_ipv4_addresses: Vec<String>,
+    /// Additional NIC / subnet uplinks with isolated policy routing tables (201..=250)
+    pub extra_uplinks: Vec<ExtraUplinkConfig>,
     /// "disabled" | "slaac" | "dhcpv6" | "static"
     pub ipv6_mode: String,
     /// CIDR format e.g. "240e::2/64" when ipv6_mode == "static"
@@ -171,6 +252,8 @@ impl Default for NetworkConfig {
             ipv4_address: String::new(),
             ipv4_gateway: String::new(),
             ipv4_dns: vec!["223.5.5.5".into(), "119.29.29.29".into()],
+            extra_ipv4_addresses: Vec::new(),
+            extra_uplinks: Vec::new(),
             ipv6_mode: "disabled".into(),
             ipv6_address: String::new(),
             ipv6_gateway: String::new(),
@@ -197,6 +280,75 @@ impl NetworkConfig {
                     .trim()
                     .parse::<std::net::Ipv4Addr>()
                     .map_err(|e| format!("invalid ipv4_gateway {:?}: {e}", self.ipv4_gateway))?;
+            }
+        }
+        for raw_ip in &self.extra_ipv4_addresses {
+            let trimmed = raw_ip.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed
+                .parse::<ipnet::Ipv4Net>()
+                .map_err(|e| format!("invalid extra_ipv4_addresses entry {trimmed:?}: {e}"))?;
+        }
+        let mut used_tables = std::collections::HashSet::new();
+        let mut used_marks = std::collections::HashSet::new();
+        for (idx, up) in self.extra_uplinks.iter().enumerate() {
+            let iface = up.interface.trim();
+            if iface.is_empty()
+                || iface.len() > 15
+                || !iface
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            {
+                return Err(format!(
+                    "extra_uplinks[{idx}] invalid interface {:?}",
+                    up.interface
+                ));
+            }
+            if self.mode == "bridge"
+                && iface != "br0"
+                && self.bridge_nics.iter().any(|b| b.trim() == iface)
+            {
+                return Err(format!(
+                    "extra_uplinks[{idx}] interface {iface:?} cannot also be enslaved in bridge_nics"
+                ));
+            }
+            up.ipv4_address
+                .trim()
+                .parse::<ipnet::Ipv4Net>()
+                .map_err(|e| format!("extra_uplinks[{idx}] invalid ipv4_address {:?}: {e}", up.ipv4_address))?;
+            if !up.ipv4_gateway.trim().is_empty() {
+                up.ipv4_gateway
+                    .trim()
+                    .parse::<std::net::Ipv4Addr>()
+                    .map_err(|e| format!("extra_uplinks[{idx}] invalid ipv4_gateway {:?}: {e}", up.ipv4_gateway))?;
+            }
+            if !(201..=250).contains(&up.route_table) {
+                return Err(format!(
+                    "extra_uplinks[{idx}] route_table {} must be in 201..=250 (table 100 is reserved)",
+                    up.route_table
+                ));
+            }
+            if !used_tables.insert(up.route_table) {
+                return Err(format!(
+                    "extra_uplinks[{idx}] duplicate route_table {}",
+                    up.route_table
+                ));
+            }
+            if up.fwmark != 0 {
+                if !(201..=250).contains(&up.fwmark) {
+                    return Err(format!(
+                        "extra_uplinks[{idx}] fwmark {} must be 0 or in 201..=250 (1/2/255 are reserved)",
+                        up.fwmark
+                    ));
+                }
+                if !used_marks.insert(up.fwmark) {
+                    return Err(format!(
+                        "extra_uplinks[{idx}] duplicate fwmark {}",
+                        up.fwmark
+                    ));
+                }
             }
         }
         if !matches!(self.ipv6_mode.as_str(), "disabled" | "slaac" | "dhcpv6" | "static") {
@@ -232,6 +384,10 @@ pub struct NicInfo {
 pub struct ServiceStates {
     pub sniffbox_running: bool,
     pub mihomo_running: bool,
+    #[serde(default)]
+    pub tessera_running: bool,
+    #[serde(default)]
+    pub tessera_installed: bool,
     pub ssh_enabled: bool,
     pub ssh_running: bool,
 }
@@ -251,6 +407,10 @@ pub struct SystemStatus {
     pub services: ServiceStates,
     pub gateway: GatewayConfig,
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub tessera_decoders: Vec<String>,
+    #[serde(default)]
+    pub tessera_groups: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -275,6 +435,12 @@ pub struct ApplyResult {
 #[serde(default)]
 pub struct NftablesRequest {
     pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoreCapRequest {
+    pub core: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

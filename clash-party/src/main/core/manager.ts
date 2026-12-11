@@ -5,7 +5,7 @@ import { promisify } from 'util'
 import { setTimeout as delay } from 'timers/promises'
 import path from 'path'
 import os from 'os'
-import { existsSync, watch, type FSWatcher as NodeFSWatcher } from 'fs'
+import { existsSync, readFileSync, watch, type FSWatcher as NodeFSWatcher } from 'fs'
 import chokidar, { type FSWatcher as ChokidarWatcher } from 'chokidar'
 import { app, dialog, ipcMain } from 'electron'
 import { mainWindow } from '../window'
@@ -94,7 +94,7 @@ const coreShutdownTimeout = 3000
 const resumeReloadDelay = 5000
 // 同一次失败内核可能连打多行，10 秒内只提示一次，避免弹窗刷屏
 const tunFailureReportInterval = 10000
-const coreProcessNames = ['mihomo', 'mihomo-alpha', 'mihomo-smart'] as const
+const coreProcessNames = ['mihomo', 'mihomo-alpha', 'mihomo-smart', 'mihomo-specific'] as const
 const tailscaleAuthNotificationKeyPrefix = 'tailscale-auth:'
 const directCoreLogLineLimit = 16 * 1024
 
@@ -267,6 +267,13 @@ function notifyTailscaleLog(line: string): void {
 }
 
 function handleDirectCoreLogData(data: Buffer | string): void {
+  const endsWithNewline = Buffer.isBuffer(data)
+    ? data.length > 0 && data[data.length - 1] === 0x0a
+    : data.endsWith('\n')
+  if (!directCoreLogLineBuffer && endsWithNewline && !data.includes('[Tailscale](')) {
+    return
+  }
+
   const text = data.toString().replaceAll('\r\n', '\n')
   const combined = directCoreLogLineBuffer + text
   const lines = combined.split('\n')
@@ -453,6 +460,9 @@ export function initCoreWatcher(): void {
   if (coreWatcher) return
 
   coreWatcher = chokidar.watch(path.join(mihomoCoreDir(), 'meta-update'), {})
+  coreWatcher.on('error', (err) => {
+    managerLogger.warn('Core watcher error', err)
+  })
   coreWatcher.on('unlinkDir', async () => {
     // 等待核心自我更新完成，避免与核心自动重启产生竞态
     await new Promise((resolve) => setTimeout(resolve, 3000))
@@ -517,8 +527,49 @@ interface CoreConfig {
   dnsGuard: DnsOverrideGuardResult
 }
 
-function buildCoreEnv(safePath?: string, ageSecretKey?: string): NodeJS.ProcessEnv {
-  const env = { ...process.env }
+function readEffectiveMemoryLimitBytes(): number {
+  const totalBytes = os.totalmem()
+  if (process.platform !== 'linux') return totalBytes
+
+  for (const cgroupPath of [
+    '/sys/fs/cgroup/memory.max',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes'
+  ]) {
+    try {
+      const raw = readFileSync(cgroupPath, 'utf-8').trim()
+      if (!raw || raw === 'max') continue
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed) && parsed > 0 && parsed < totalBytes) {
+        return parsed
+      }
+    } catch {
+      // cgroup file unavailable; fall back to next source
+    }
+  }
+  return totalBytes
+}
+
+export function computeDefaultGoMemLimit(totalBytes = readEffectiveMemoryLimitBytes()): string {
+  const totalMiB = Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes / (1024 * 1024) : 1024
+  const limitMiB = Math.min(Math.max(Math.floor(totalMiB * 0.25), 128), 384)
+  return `${limitMiB}MiB`
+}
+
+export function buildCoreEnv(
+  safePath?: string,
+  ageSecretKey?: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  totalBytes?: number
+): NodeJS.ProcessEnv {
+  const env = { ...baseEnv }
+  if (!env.GOMEMLIMIT?.trim()) {
+    const configuredLimit = env.PPGW_CORE_GOMEMLIMIT?.trim()
+    env.GOMEMLIMIT = configuredLimit || computeDefaultGoMemLimit(totalBytes)
+  }
+  if (!env.GOGC?.trim()) {
+    const configuredGogc = env.PPGW_CORE_GOGC?.trim()
+    env.GOGC = configuredGogc || '50'
+  }
   const normalizedAgeSecretKey = parseAgeSecretKeys(ageSecretKey).join('\n')
   if (normalizedAgeSecretKey) {
     env.CLASH_AGE_SECRET_KEY = normalizedAgeSecretKey
@@ -671,6 +722,17 @@ function setupCoreListeners(
 ): void {
   const { logLevel, startupMode } = config
   let startupSettled = false
+  let coreStartupCompleted = false
+  let apiReadyHandled = false
+  let startupFallbackTimer: NodeJS.Timeout | null = null
+
+  const clearStartupFallbackTimer = (): void => {
+    if (startupFallbackTimer) {
+      clearTimeout(startupFallbackTimer)
+      startupFallbackTimer = null
+    }
+  }
+
   const startupTimer =
     startupMode === 'log'
       ? setTimeout(() => {
@@ -686,6 +748,7 @@ function setupCoreListeners(
   }
 
   const rejectStartup = (reason: unknown): void => {
+    clearStartupFallbackTimer()
     if (startupSettled) return
     startupSettled = true
     if (startupTimer) clearTimeout(startupTimer)
@@ -709,6 +772,12 @@ function setupCoreListeners(
   }
 
   const completeCoreStartup = async (): Promise<void> => {
+    if (coreStartupCompleted) return
+    coreStartupCompleted = true
+    clearStartupFallbackTimer()
+    if (!config.tunEnabled) {
+      proc.stdout?.off('data', onStdoutData)
+    }
     try {
       await uploadRuntimeConfigIfChanged()
     } catch (error) {
@@ -723,11 +792,14 @@ function setupCoreListeners(
   }
 
   proc.once('error', (error) => {
+    clearStartupFallbackTimer()
     managerLogger.error('Core process error', error)
     rejectStartup(new Error(`Failed to start core process: ${error.message}`))
   })
 
   proc.on('close', async (code, signal) => {
+    clearStartupFallbackTimer()
+    proc.stdout?.off('data', onStdoutData)
     managerLogger.info(`Core closed, code: ${code}, signal: ${signal}`)
     stopCoreProcessWatchdog(proc.pid)
 
@@ -763,7 +835,7 @@ function setupCoreListeners(
 
   let lastTunFailureAt = 0
 
-  proc.stdout?.on('data', async (data) => {
+  const onStdoutData = async (data: Buffer | string): Promise<void> => {
     const str = data.toString()
 
     // TUN 权限错误
@@ -835,37 +907,53 @@ function setupCoreListeners(
       (process.platform !== 'win32' && str.includes('RESTful API unix listening at')) ||
       (process.platform === 'win32' && str.includes('RESTful API pipe listening at'))
 
-    if (isApiReady) {
+    if (isApiReady && !apiReadyHandled) {
+      apiReadyHandled = true
       if (process.platform === 'linux') {
-        import('fs/promises')
-          .then(({ writeFile }) =>
-            writeFile('/tmp/ppgw_clash_ready.ts', `${Math.floor(Date.now() / 1000)}\n`)
-          )
-          .catch(() => {})
+        writeFile('/tmp/ppgw_clash_ready.ts', `${Math.floor(Date.now() / 1000)}\n`).catch(() => {})
       }
+      const apiStreamsPromise = startMihomoApiStreams()
+      apiStreamsPromise.catch((error) => {
+        managerLogger.error('Failed to start Mihomo API streams', error)
+        rejectStartup(error)
+      })
+
       resolveStartup([
         new Promise((innerResolve) => {
-          proc.stdout?.on('data', async (innerData) => {
-            if (
-              innerData
-                .toString()
-                .toLowerCase()
-                .includes('start initial compatible provider default')
-            ) {
-              completeCoreStartup()
-                .then(() => innerResolve())
-                .catch((error) => {
-                  managerLogger.warn('Failed to complete core startup', error)
-                  innerResolve()
-                })
+          let settled = false
+          const finish = (): void => {
+            if (settled) return
+            settled = true
+            proc.stdout?.off('data', onProviderReady)
+            clearStartupFallbackTimer()
+            apiStreamsPromise
+              .then(() => {
+                if (child !== proc && !startupSettled) return
+                return completeCoreStartup()
+              })
+              .then(() => innerResolve())
+              .catch((error) => {
+                managerLogger.warn('Failed to complete core startup', error)
+                innerResolve()
+              })
+          }
+          const onProviderReady = (innerData: Buffer | string): void => {
+            if (innerData.toString().toLowerCase().includes('start initial compatible provider')) {
+              finish()
+            }
+          }
+          proc.stdout?.on('data', onProviderReady)
+          apiStreamsPromise.finally(() => {
+            if (!settled && !coreStartupCompleted && child === proc) {
+              startupFallbackTimer = setTimeout(finish, 1500)
             }
           })
         })
       ])
-
-      await startMihomoApiStreams()
     }
-  })
+  }
+
+  proc.stdout?.on('data', onStdoutData)
 
   if (startupMode === 'post-up') {
     if (!hookWaiter) {
@@ -1231,12 +1319,12 @@ export async function checkProfileConfig(
 
       if (errorLines.length === 0) {
         const allLines = stdout.split('\n').filter((line) => line.trim().length > 0)
-        // 内核根本没能启动时（动态链接失败、缺符号、架构不匹配）只有 stderr 有内容，
+        // 内核根本没能启动时（动态链接失败、缺符号、架构不匹配或 ENOENT）只有 stderr 或 error.message 有内容，
         // stdout 为空，此前拼出来的是一句没有任何原因的“配置检查失败”。
+        const stderrLines = (stderr ?? '').split('\n').filter((line) => line.trim().length > 0)
+        const fallbackLines = error.message?.trim() ? [error.message.trim()] : []
         const detailLines =
-          allLines.length > 0
-            ? allLines
-            : (stderr ?? '').split('\n').filter((line) => line.trim().length > 0)
+          allLines.length > 0 ? allLines : stderrLines.length > 0 ? stderrLines : fallbackLines
         throw new Error(
           `${i18next.t('mihomo.error.profileCheckFailed')}:\n${detailLines.join('\n')}`
         )

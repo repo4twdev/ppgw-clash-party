@@ -85,7 +85,8 @@ const SAVED_ENV_KEYS = [
   'PPGW_DOCKER',
   'PPGW_DATA_DIR',
   'PPGW_FALLBACK_DIR',
-  'PPGW_AGENT_SOCK'
+  'PPGW_AGENT_SOCK',
+  'PPGW_TESSERA_CONFIG'
 ] as const
 
 const REPO_FILES_DIR = path.resolve(__dirname, '../../../extra/files')
@@ -342,5 +343,142 @@ describe('Sniffbox runtime toggle & Mihomo TPROXY takeover', () => {
     expect(state.callOrder).toEqual(['stopCore(true)', 'agentApply(true)', 'startCore()'])
 
     expect(applySpy).toHaveBeenCalledTimes(4)
+  })
+
+  it('injects TESSERA SOCKS5 node, protects Tessera ports, and adds Tessera remote domains to fake-ip-filter', async () => {
+    const tesseraCfgPath = path.join(tempRoot, 'tessera.json')
+    writeFileSync(
+      tesseraCfgPath,
+      JSON.stringify({
+        upstreams: [{ name: 'ss1', server: 'relay.example.com:8388' }],
+        decoders: [
+          {
+            name: 'hk',
+            psk: 'secret-hk',
+            paths: [{ id: 1, name: 'hk-iplc', remote: '104.16.132.228:443' }]
+          },
+          {
+            name: 'uswest',
+            psk: 'secret',
+            paths: [
+              { id: 1, name: 'direct-udp', remote: 'usw.example.org:3478' },
+              {
+                id: 2,
+                name: 'ip-only',
+                remote: '104.16.132.229:443',
+                cover_tls: { server_name: 'cdn.example.net', ws_host: 'ws.example.net:443' }
+              }
+            ]
+          }
+        ],
+        routing: {
+          decoder_groups: [
+            {
+              name: 'asia-pool',
+              members: [{ decoder: 'hk' }]
+            }
+          ]
+        }
+      }),
+      'utf-8'
+    )
+    process.env.PPGW_TESSERA_CONFIG = tesseraCfgPath
+
+    mocks.getControledMihomoConfig.mockResolvedValue({
+      'mixed-port': 10800,
+      'socks-port': 19090,
+      port: 7892
+    })
+    mocks.getProfile.mockResolvedValue({
+      proxies: [
+        { name: 'node1', type: 'ss', server: '1.1.1.1', port: 443, cipher: 'aes-128-gcm', password: 'pw' }
+      ],
+      'proxy-groups': [
+        { name: 'PROXY', type: 'select', proxies: ['node1'] },
+        { name: 'DIRECT_ONLY', type: 'select', proxies: ['DIRECT'] }
+      ],
+      rules: ['MATCH,PROXY']
+    })
+
+    writeGatewayCfg({
+      sniffbox_enable: false,
+      tessera_enable: true,
+      tessera_mihomo_node: true,
+      tessera_socks_port: 10800,
+      tessera_web_port: 19090,
+      dns_burn: false
+    })
+
+    const outPath = path.join(tempRoot, 'tessera-mihomo.yaml')
+    const { generateProfile } = await import('../core/factory')
+    await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+    const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+    expect(parsed['mixed-port']).toBe(7890)
+    expect(parsed['socks-port']).toBe(7891)
+
+    expect(parsed.proxies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'TESSERA',
+          type: 'socks5',
+          server: '127.0.0.1',
+          port: 10800,
+          udp: true
+        }),
+        expect.objectContaining({
+          name: 'TESSERA-hk',
+          type: 'socks5',
+          server: '127.0.0.1',
+          port: 10800,
+          username: 'hk',
+          password: '1',
+          udp: true
+        }),
+        expect.objectContaining({
+          name: 'TESSERA-uswest',
+          type: 'socks5',
+          server: '127.0.0.1',
+          port: 10800,
+          username: 'uswest',
+          password: '1',
+          udp: true
+        }),
+        expect.objectContaining({
+          name: 'TESSERA-asia-pool',
+          type: 'socks5',
+          server: '127.0.0.1',
+          port: 10800,
+          username: 'asia-pool',
+          password: '1',
+          udp: true
+        })
+      ])
+    )
+    const groups = parsed['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    expect(groups.find((g) => g.name === 'PROXY')?.proxies).toEqual(
+      expect.arrayContaining(['TESSERA', 'TESSERA-hk', 'TESSERA-uswest', 'TESSERA-asia-pool'])
+    )
+    expect(groups.find((g) => g.name === 'DIRECT_ONLY')?.proxies).not.toContain('TESSERA')
+    expect(groups.find((g) => g.name === 'DIRECT_ONLY')?.proxies).not.toContain('TESSERA-hk')
+
+    expect(parsed.dns?.['fake-ip-filter']).toEqual(
+      expect.arrayContaining([
+        '+.relay.example.com',
+        '+.usw.example.org',
+        '+.cdn.example.net',
+        '+.ws.example.net'
+      ])
+    )
+    expect(parsed.dns?.['nameserver-policy']).toEqual(
+      expect.objectContaining({
+        '+.relay.example.com': '223.5.5.5:53',
+        '+.usw.example.org': '223.5.5.5:53',
+        '+.cdn.example.net': '223.5.5.5:53',
+        '+.ws.example.net': '223.5.5.5:53'
+      })
+    )
+
+    validateWithMihomoCores(outPath, path.join(tempRoot, 'mihomo-work-tessera'))
   })
 })

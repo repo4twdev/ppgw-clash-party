@@ -329,6 +329,8 @@ describe('Docker Proxy Edition backend behavior', () => {
       writeFileSync(path.join(state.dataDir, 'work', 'config.yaml'), 'transient: true\n', 'utf-8')
       mkdirSync(path.join(state.dataDir, 'cache'), { recursive: true })
       writeFileSync(path.join(state.dataDir, 'cache', 'blob'), 'ignored', 'utf-8')
+      mkdirSync(path.join(state.dataDir, 'cores'), { recursive: true })
+      writeFileSync(path.join(state.dataDir, 'cores', 'mihomo'), 'binary', 'utf-8')
 
       const { ensureInitialWebPasswordFromEnv, verifyPassword } = await import('./auth')
       await ensureInitialWebPasswordFromEnv()
@@ -355,6 +357,7 @@ describe('Docker Proxy Edition backend behavior', () => {
       expect(existsSync(path.join(state.dataDir, 'substore', 'sub-store.bundle.js'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'work', 'config.yaml'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'cache', 'blob'))).toBe(false)
+      expect(existsSync(path.join(state.dataDir, 'cores', 'mihomo'))).toBe(false)
 
       const restoredCfg = await agentGetGatewayConfig()
       expect(verifyPassword('seed-password', restoredCfg.clash_web_password_hash)).toBe(true)

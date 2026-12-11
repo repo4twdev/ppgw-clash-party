@@ -19,6 +19,7 @@ export PPGW_KIOSK=1
 export PPGW_WEB_PORT=80
 export PPGW_AGENT_SOCK=/run/ppgw-agent.sock
 export PPGW_MIHOMO_SOCK=/tmp/ppgw-mihomo.sock
+export PPGW_CORE_GOGC=50
 
 # Stop headless fallback if X11 Kiosk comes up and wait briefly for SingletonLock release
 if pkill -u ppgw -f 'ozone-platform=headless' >/dev/null 2>&1; then

@@ -9,6 +9,7 @@ import {
   broadcastWebEvent,
   clearCachedWebEvent,
   hasWebEventSubscribers,
+  onWebEventSubscribersChange,
   setCachedWebEvent
 } from '../webserver/eventBus'
 import { tray } from '../resolve/tray'
@@ -29,6 +30,20 @@ let currentIpcPath: string = ''
 const MAX_RETRY = 10
 const RECONNECT_INTERVAL_MS = 1000
 const MAX_RECONNECT_INTERVAL_MS = 5000
+const MAX_CACHED_CONNECTIONS = 500
+const MAX_LOGS_PER_SECOND = 60
+
+let logsRateWindowStart = 0
+let logsRateWindowCount = 0
+
+function hasActiveMihomoUiConsumer(options?: { requireVisibleWindow?: boolean }): boolean {
+  if (hasWebEventSubscribers()) return true
+  if (!mainWindow || mainWindow.isDestroyed()) return false
+  if (process.env.PPGW_HEADLESS === '1' || process.env.PPGW_PURE_NODE === '1') {
+    return Boolean(mainWindow.isVisible())
+  }
+  return !options?.requireVisibleWindow || __LEGACY_BUILD__ || Boolean(mainWindow.isVisible())
+}
 
 function sendMihomoRendererEvent(
   channel: string,
@@ -112,6 +127,18 @@ function activateStream(stream: MihomoStreamState): void {
 function stopStream(stream: MihomoStreamState): void {
   stream.active = false
   stream.retry = 0
+  stream.generation++
+  clearStreamReconnect(stream)
+
+  const ws = stream.ws
+  stream.ws = null
+  if (ws) {
+    disposeStreamSocket(ws)
+  }
+}
+
+function pauseStreamSocket(stream: MihomoStreamState): void {
+  if (!stream.active) return
   stream.generation++
   clearStreamReconnect(stream)
 
@@ -461,9 +488,9 @@ export const mihomoGroupDelay = async (group: string, url?: string): Promise<IMi
   })
 }
 
-export const mihomoUpgrade = async (): Promise<void> => {
-  const instance = await getAxios()
-  return await instance.post('/upgrade', undefined, { timeout: 90000 })
+export const mihomoUpgrade = async (targetCore?: string): Promise<IMihomoUpgradeResult> => {
+  const { upgradeMihomoCore } = await import('../utils/github')
+  return await upgradeMihomoCore(targetCore)
 }
 
 export const mihomoUpgradeUI = async (): Promise<void> => {
@@ -647,17 +674,31 @@ export const startMihomoLogs = async (): Promise<void> => {
 }
 
 export const stopMihomoLogs = (): void => {
+  logsRateWindowStart = 0
+  logsRateWindowCount = 0
   stopStream(logsStream)
 }
+
+onWebEventSubscribersChange((count) => {
+  if (!logsStream.active) return
+  if (count > 0) {
+    if (!logsStream.ws && !logsStream.reconnectTimer && hasCoreProcess()) {
+      void mihomoLogs()
+    }
+  } else if (!hasActiveMihomoUiConsumer()) {
+    pauseStreamSocket(logsStream)
+  }
+})
 
 const mihomoLogs = async (): Promise<void> => {
   const generation = beginStreamConnection(logsStream)
   if (generation === null) return
+  if (!hasActiveMihomoUiConsumer()) return
 
   let ws: WebSocket
   try {
     const { 'log-level': logLevel = 'info' } = await getControledMihomoConfig()
-    if (!isCurrentStream(logsStream, generation)) return
+    if (!isCurrentStream(logsStream, generation) || !hasActiveMihomoUiConsumer()) return
     ;({ ws } = createMihomoWebSocket(`/logs?level=${logLevel}`))
   } catch {
     scheduleStreamReconnect(logsStream, generation, mihomoLogs)
@@ -667,6 +708,15 @@ const mihomoLogs = async (): Promise<void> => {
 
   ws.onmessage = (e): void => {
     if (!isCurrentStream(logsStream, generation)) return
+    if (!hasActiveMihomoUiConsumer()) return
+
+    const now = Date.now()
+    if (now - logsRateWindowStart >= 1000) {
+      logsRateWindowStart = now
+      logsRateWindowCount = 0
+    }
+    if (logsRateWindowCount >= MAX_LOGS_PER_SECOND) return
+    logsRateWindowCount++
 
     const data = e.data as string
     logsStream.retry = MAX_RETRY
@@ -680,6 +730,7 @@ const mihomoLogs = async (): Promise<void> => {
   ws.onclose = (): void => {
     if (!isCurrentStream(logsStream, generation)) return
     logsStream.ws = null
+    if (!hasActiveMihomoUiConsumer()) return
     scheduleStreamReconnect(logsStream, generation, mihomoLogs)
   }
 
@@ -719,8 +770,14 @@ const mihomoConnections = async (): Promise<void> => {
     try {
       const info = JSON.parse(data) as IMihomoConnectionsInfo
       recordTrafficUsage(info)
-      setCachedWebEvent('mihomoConnections', info)
-      sendMihomoRendererEvent('mihomoConnections', info, { requireVisibleWindow: true })
+      const cachedSnapshot =
+        info.connections && info.connections.length > MAX_CACHED_CONNECTIONS
+          ? { ...info, connections: info.connections.slice(0, MAX_CACHED_CONNECTIONS) }
+          : info
+      setCachedWebEvent('mihomoConnections', cachedSnapshot)
+      if (hasActiveMihomoUiConsumer({ requireVisibleWindow: true })) {
+        sendMihomoRendererEvent('mihomoConnections', info, { requireVisibleWindow: true })
+      }
     } catch {
       // ignore
     }

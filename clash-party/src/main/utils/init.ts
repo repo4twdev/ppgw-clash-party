@@ -378,7 +378,7 @@ async function migrateSiderOrder(): Promise<void> {
     patch.subStoreSiderPlacedNextToUsage = true
   }
   if (process.env.PPGW_DOCKER === '1') {
-    const dockerHidden = new Set(['gateway', 'sysnet', 'sbweb'])
+    const dockerHidden = new Set(['gateway', 'sysnet', 'sbweb', 'tessera'])
     if (nextSiderOrder.some((item) => dockerHidden.has(item))) {
       nextSiderOrder = nextSiderOrder.filter((item) => !dockerHidden.has(item))
     }

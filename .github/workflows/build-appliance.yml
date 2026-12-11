@@ -23,8 +23,33 @@ permissions:
   contents: write
 
 jobs:
+  check-release:
+    name: Check Existing Release Assets
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            ASSET_COUNT="$(gh release view "${REF_NAME}" --repo "${REPO}" --json assets --jq '.assets | length' 2>/dev/null || echo 0)"
+            if [[ "${ASSET_COUNT}" -gt 0 ]]; then
+              echo "Release ${REF_NAME} already has ${ASSET_COUNT} pre-built assets uploaded; skipping CI appliance overwrite."
+              echo "should_build=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          echo "should_build=true" >> "${GITHUB_OUTPUT}"
+
   build-rust:
     name: Build Rust Data Plane (sniffbox & sb-agent)
+    needs: [check-release]
+    if: needs.check-release.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     container:
       image: rust:1-bookworm
@@ -72,6 +97,8 @@ jobs:
 
   build-clash-party:
     name: Build Clash Party Gateway Edition (Linux x64)
+    needs: [check-release]
+    if: needs.check-release.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

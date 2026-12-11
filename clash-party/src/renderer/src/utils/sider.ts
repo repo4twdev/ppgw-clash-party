@@ -3,7 +3,7 @@ import { isDockerRuntime } from './webIpc'
 
 export const SIDER_CARD_KEYS: SiderCardKey[] = DEFAULT_SIDER_ORDER
 
-const DOCKER_HIDDEN_SIDER_KEYS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb'])
+const DOCKER_HIDDEN_SIDER_KEYS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb', 'tessera'])
 
 export function getActiveSiderKeys(): SiderCardKey[] {
   if (!isDockerRuntime()) return SIDER_CARD_KEYS
@@ -14,6 +14,7 @@ export const SIDER_CARD_ROUTES: Record<SiderCardKey, string> = {
   gateway: '/gateway',
   sysnet: '/sysnet',
   sbweb: '/sbweb',
+  tessera: '/tessera',
   appliance: '/appliance',
   sysproxy: '/sysproxy',
   tun: '/tun',

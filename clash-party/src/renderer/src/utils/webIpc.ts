@@ -34,6 +34,14 @@ export function getWebPortRuntime(): number {
 }
 
 const STICKY_EVENT_CHANNELS = new Set(['mihomoTraffic', 'mihomoMemory', 'mihomoConnections'])
+const LONG_IPC_CHANNELS = new Set([
+  'mihomoUpgrade',
+  'installSpecificMihomoCore',
+  'downloadSmartModel',
+  'mihomoUpgradeGeo',
+  'mihomoUpgradeUI',
+  'downloadSubStore'
+])
 const WS_HEARTBEAT_INTERVAL_MS = 25000
 
 const listenerMap = new Map<string, Set<IpcListener>>()
@@ -48,6 +56,28 @@ const pendingCalls = new Map<
 const sendQueue: string[] = []
 let reconnectTimer: number | undefined
 let heartbeatTimer: number | undefined
+let subscriptionSyncScheduled = false
+let lastSyncedChannelsSignature = ''
+
+function sendSubscribedChannels(socket: WebSocket): void {
+  if (socket.readyState !== WebSocket.OPEN) return
+  const channels = Array.from(listenerMap.keys()).sort()
+  lastSyncedChannelsSignature = channels.join('\u0000')
+  socket.send(JSON.stringify({ type: 'subscribe', channels }))
+}
+
+function scheduleWebSubscriptionSync(): void {
+  if (!isBrowserMode || subscriptionSyncScheduled) return
+  const nextSignature = Array.from(listenerMap.keys()).sort().join('\u0000')
+  if (nextSignature === lastSyncedChannelsSignature) return
+  subscriptionSyncScheduled = true
+  queueMicrotask(() => {
+    subscriptionSyncScheduled = false
+    if (ws && wsConnected && ws.readyState === WebSocket.OPEN) {
+      sendSubscribedChannels(ws)
+    }
+  })
+}
 
 function stopHeartbeat(): void {
   if (heartbeatTimer !== undefined) {
@@ -99,6 +129,7 @@ export function connectWebIpcSocket(): void {
       reconnectTimer = undefined
     }
     startHeartbeat(socket)
+    sendSubscribedChannels(socket)
     while (sendQueue.length > 0 && socket.readyState === WebSocket.OPEN) {
       const payload = sendQueue.shift()
       if (payload) socket.send(payload)
@@ -183,10 +214,11 @@ function invokeOverWebSocket(channel: string, args: unknown[]): Promise<unknown>
 
   return new Promise((resolve, reject) => {
     const id = ++reqSeq
+    const timeoutMs = LONG_IPC_CHANNELS.has(channel) ? 180000 : 45000
     const timer = window.setTimeout(() => {
       pendingCalls.delete(id)
       reject(new Error(`Web IPC timeout (${channel})`))
-    }, 45000)
+    }, timeoutMs)
 
     pendingCalls.set(id, { resolve, reject, timer })
     const serialized = JSON.stringify({ id, type: 'invoke', channel, args })
@@ -211,11 +243,15 @@ export function installWebIpcShim(): void {
       },
       on: (channel: string, listener: IpcListener): (() => void) => {
         let set = listenerMap.get(channel)
+        const isNewChannel = !set
         if (!set) {
           set = new Set()
           listenerMap.set(channel, set)
         }
         set.add(listener)
+        if (isNewChannel) {
+          scheduleWebSubscriptionSync()
+        }
         const cachedArgs = latestStickyEvents.get(channel)
         if (cachedArgs) {
           queueMicrotask(() => {
@@ -232,14 +268,23 @@ export function installWebIpcShim(): void {
           set?.delete(listener)
           if (set && set.size === 0) {
             listenerMap.delete(channel)
+            scheduleWebSubscriptionSync()
           }
         }
       },
       removeListener: (channel: string, listener: IpcListener): void => {
-        listenerMap.get(channel)?.delete(listener)
+        const set = listenerMap.get(channel)
+        if (!set) return
+        set.delete(listener)
+        if (set.size === 0) {
+          listenerMap.delete(channel)
+          scheduleWebSubscriptionSync()
+        }
       },
       removeAllListeners: (channel: string): void => {
-        listenerMap.delete(channel)
+        if (listenerMap.delete(channel)) {
+          scheduleWebSubscriptionSync()
+        }
       }
     },
     process: {

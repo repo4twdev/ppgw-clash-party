@@ -21,6 +21,7 @@ import {
   SubStore,
   Sysnet,
   Sysproxy,
+  Tessera,
   Traffic,
   Tun
 } from './route-pages'
@@ -65,6 +66,14 @@ const routes = [
     element: (
       <DockerHiddenRoute>
         <SbWeb />
+      </DockerHiddenRoute>
+    )
+  },
+  {
+    path: '/tessera',
+    element: (
+      <DockerHiddenRoute>
+        <Tessera />
       </DockerHiddenRoute>
     )
   },

@@ -309,6 +309,12 @@ async function startSubStoreServerInternal(): Promise<void> {
   }
 
   env.ELECTRON_RUN_AS_NODE = '1'
+  const filteredNodeOptions = (env.NODE_OPTIONS || '')
+    .replace(/--max-old-space-size(?:=|\s+)\d+/g, '')
+    .trim()
+  env.NODE_OPTIONS = filteredNodeOptions
+    ? `${filteredNodeOptions} --max-old-space-size=192`
+    : '--max-old-space-size=192'
   env.SUB_STORE_BACKEND_API_HOST = '127.0.0.1'
   env.SUB_STORE_BACKEND_API_PORT = String(port)
   env.SUB_STORE_DATA_BASE_PATH = subStoreDataDir()

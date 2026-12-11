@@ -29,6 +29,7 @@ import UsageCard from '@renderer/components/sider/usage-card'
 import GatewayCard from '@renderer/components/sider/gateway-card'
 import SysnetCard from '@renderer/components/sider/sysnet-card'
 import SbWebCard from '@renderer/components/sider/sbweb-card'
+import TesseraCard from '@renderer/components/sider/tessera-card'
 import ApplianceCard from '@renderer/components/sider/appliance-card'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { mergeSiderOrder, SIDER_CARD_ROUTES } from '@renderer/utils/sider'
@@ -39,6 +40,7 @@ const componentMap: Record<SiderCardKey, React.FC<{ iconOnly?: boolean; expanded
   gateway: GatewayCard,
   sysnet: SysnetCard,
   sbweb: SbWebCard,
+  tessera: TesseraCard,
   appliance: ApplianceCard,
   sysproxy: SysproxySwitcher,
   tun: TunSwitcher,

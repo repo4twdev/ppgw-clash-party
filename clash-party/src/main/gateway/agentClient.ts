@@ -22,6 +22,8 @@ const TRANSIENT_DATA_ENTRIES = new Set([
   'test',
   'cache',
   'logs',
+  'cores',
+  'core-hooks',
   'substore',
   '.factory-reset',
   'auth'
@@ -110,11 +112,15 @@ function collectFallbackStatus(): ISystemStatus {
     services: {
       sniffbox_running: false,
       mihomo_running: existsSync(process.env.PPGW_MIHOMO_SOCK || '/tmp/ppgw-mihomo.sock'),
+      tessera_running: false,
+      tessera_installed: existsSync('/usr/local/bin/tessera-client'),
       ssh_enabled: false,
       ssh_running: false
     },
     gateway,
     network,
+    tessera_decoders: [],
+    tessera_groups: [],
     dry_run: !docker,
     docker_mode: docker
   }
@@ -213,6 +219,9 @@ function saveFallbackGatewayConfig(cfg: IGatewayConfig): IApplyResult {
   const prev = readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
   const cold =
     prev.sniffbox_enable !== cfg.sniffbox_enable ||
+    prev.sniffbox_backend !== cfg.sniffbox_backend ||
+    (prev.tessera_target || '') !== (cfg.tessera_target || '') ||
+    prev.tessera_socks_port !== cfg.tessera_socks_port ||
     prev.fake_cidr !== cfg.fake_cidr ||
     prev.udp_enable !== cfg.udp_enable ||
     prev.udp_max_sessions !== cfg.udp_max_sessions ||
@@ -267,6 +276,41 @@ export async function agentGetGatewayConfig(): Promise<IGatewayConfig> {
   }
 }
 
+export interface ITesseraConfigSummary {
+  domains: string[]
+  decoders: string[]
+  groups: string[]
+}
+
+export async function agentGetTesseraSummary(): Promise<ITesseraConfigSummary> {
+  if (isDockerMode()) {
+    return { domains: [], decoders: [], groups: [] }
+  }
+  try {
+    const res = await agentJson<{
+      ok?: boolean
+      domains?: unknown
+      decoders?: unknown
+      groups?: unknown
+    }>('GET', '/v1/tessera/domains')
+    const toStrList = (arr: unknown): string[] =>
+      Array.isArray(arr)
+        ? arr.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+        : []
+    return {
+      domains: toStrList(res?.domains),
+      decoders: toStrList(res?.decoders),
+      groups: toStrList(res?.groups)
+    }
+  } catch {
+    return { domains: [], decoders: [], groups: [] }
+  }
+}
+
+export async function agentGetTesseraDomains(): Promise<string[]> {
+  return (await agentGetTesseraSummary()).domains
+}
+
 export async function agentApplyGatewayConfig(cfg: IGatewayConfig): Promise<IApplyResult> {
   if (isDockerMode()) {
     return saveFallbackGatewayConfig(cfg)
@@ -286,7 +330,13 @@ export async function agentGetNetworkConfig(): Promise<INetworkConfig> {
     return readFallbackJson<INetworkConfig>('network.json', DEFAULT_NETWORK_CONFIG)
   }
   try {
-    return await agentJson<INetworkConfig>('GET', '/v1/network')
+    const raw = await agentJson<Partial<INetworkConfig>>('GET', '/v1/network')
+    return {
+      ...DEFAULT_NETWORK_CONFIG,
+      ...raw,
+      extra_ipv4_addresses: raw.extra_ipv4_addresses || [],
+      extra_uplinks: raw.extra_uplinks || []
+    }
   } catch (err) {
     if (isSocketMissingError(err)) {
       return readFallbackJson<INetworkConfig>('network.json', DEFAULT_NETWORK_CONFIG)

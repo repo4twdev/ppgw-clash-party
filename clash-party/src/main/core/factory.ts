@@ -1,6 +1,6 @@
 import { copyFile, mkdir, readFile, stat } from 'fs/promises'
 import vm from 'vm'
-import { existsSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync, writeFileSync } from 'fs'
 import path from 'path'
 import { isIP } from 'net'
 import {
@@ -35,7 +35,11 @@ import { DEFAULT_GATEWAY_CONFIG, type IGatewayConfig } from '../../shared/gatewa
 import { atomicWriteFile } from '../utils/safeFile'
 import { compileLocalRuntime } from '../local/service'
 import { isLocalProfile } from '../../shared/local-config'
-import { agentGetGatewayConfig } from '../gateway/agentClient'
+import {
+  agentGetGatewayConfig,
+  agentGetTesseraSummary,
+  type ITesseraConfigSummary
+} from '../gateway/agentClient'
 import { applyGatewayDnsBurn } from '../gateway/dnsBurn'
 import { evaluateDnsOverrideGuard, type DnsOverrideGuardResult } from './dnsOverrideGuard'
 
@@ -187,6 +191,237 @@ function normalizeFakeIpDomainEntry(raw: string): string | null {
   return `+.${stripped}`
 }
 
+function extractRemoteHost(rawRemote: string): string | null {
+  const s = rawRemote.trim()
+  if (!s) return null
+  let host = s
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']')
+    if (end > 1) {
+      host = s.slice(1, end)
+    }
+  } else {
+    const firstColon = s.indexOf(':')
+    const lastColon = s.lastIndexOf(':')
+    if (firstColon !== -1 && firstColon === lastColon) {
+      host = s.slice(0, lastColon)
+    }
+  }
+  host = host.trim().toLowerCase()
+  if (!host || host === 'localhost' || isIP(host) !== 0) {
+    return null
+  }
+  return host
+}
+
+export function readTesseraConfigSummary(
+  configPath = process.env.PPGW_TESSERA_CONFIG || '/etc/ppgw/tessera/client.json'
+): ITesseraConfigSummary {
+  try {
+    let resolvedPath = configPath
+    if (!existsSync(resolvedPath) && !process.env.PPGW_TESSERA_CONFIG) {
+      const legacyPath = '/etc/ppgw/tessera.json'
+      if (existsSync(legacyPath)) {
+        resolvedPath = legacyPath
+      }
+    }
+    if (!existsSync(resolvedPath)) {
+      return { domains: [], decoders: [], groups: [] }
+    }
+    const parsed = JSON.parse(readFileSync(resolvedPath, 'utf-8')) as {
+      upstreams?: Array<{ server?: unknown }>
+      decoders?: Array<{
+        name?: unknown
+        paths?: Array<{
+          remote?: unknown
+          cover_tls?: { server_name?: unknown; ws_host?: unknown }
+        }>
+      }>
+      routing?: {
+        decoder_groups?: Array<{ name?: unknown }>
+      }
+    }
+    const domains = new Set<string>()
+    const decoders: string[] = []
+    const groups: string[] = []
+    const addCandidate = (val: unknown): void => {
+      if (typeof val !== 'string') return
+      const host = extractRemoteHost(val)
+      if (host) domains.add(host)
+    }
+    if (Array.isArray(parsed.upstreams)) {
+      for (const u of parsed.upstreams) {
+        addCandidate(u?.server)
+      }
+    }
+    if (Array.isArray(parsed.decoders)) {
+      for (const dec of parsed.decoders) {
+        if (typeof dec?.name === 'string') {
+          const name = dec.name.trim()
+          if (name && !decoders.includes(name)) {
+            decoders.push(name)
+          }
+        }
+        if (!Array.isArray(dec?.paths)) continue
+        for (const p of dec.paths) {
+          addCandidate(p?.remote)
+          addCandidate(p?.cover_tls?.server_name)
+          addCandidate(p?.cover_tls?.ws_host)
+        }
+      }
+    }
+    if (Array.isArray(parsed.routing?.decoder_groups)) {
+      for (const grp of parsed.routing.decoder_groups) {
+        if (typeof grp?.name === 'string') {
+          const name = grp.name.trim()
+          if (name && !groups.includes(name)) {
+            groups.push(name)
+          }
+        }
+      }
+    }
+    return {
+      domains: Array.from(domains).sort(),
+      decoders,
+      groups
+    }
+  } catch {
+    return { domains: [], decoders: [], groups: [] }
+  }
+}
+
+export function readTesseraRemoteDomains(
+  configPath = process.env.PPGW_TESSERA_CONFIG || '/etc/ppgw/tessera/client.json'
+): string[] {
+  return readTesseraConfigSummary(configPath).domains
+}
+
+async function resolveTesseraConfigSummary(): Promise<ITesseraConfigSummary> {
+  const local = readTesseraConfigSummary()
+  if (
+    local.domains.length > 0 ||
+    local.decoders.length > 0 ||
+    local.groups.length > 0 ||
+    process.env.PPGW_TESSERA_CONFIG
+  ) {
+    return local
+  }
+  const fromAgent = await agentGetTesseraSummary()
+  const mergedDomains = new Set<string>()
+  for (const d of fromAgent.domains) {
+    const host = extractRemoteHost(d)
+    if (host) mergedDomains.add(host)
+  }
+  const cleanNames = (items: string[]): string[] => {
+    const out: string[] = []
+    for (const raw of items) {
+      const t = raw.trim()
+      if (t && !out.includes(t)) out.push(t)
+    }
+    return out
+  }
+  return {
+    domains: Array.from(mergedDomains).sort(),
+    decoders: cleanNames(fromAgent.decoders),
+    groups: cleanNames(fromAgent.groups)
+  }
+}
+
+const TESSERA_ELIGIBLE_GROUP_TYPES = new Set([
+  'select',
+  'url-test',
+  'fallback',
+  'load-balance',
+  'smart'
+])
+
+const BUILTIN_GROUP_TARGETS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'])
+
+export function applyTesseraMihomoNode(
+  profile: IMihomoConfig,
+  gwCfg: IGatewayConfig,
+  summary?: Pick<ITesseraConfigSummary, 'decoders' | 'groups'>
+): void {
+  if (!gwCfg.tessera_enable || gwCfg.tessera_mihomo_node === false) {
+    return
+  }
+  const socksPort = Number(gwCfg.tessera_socks_port) || 10800
+  const proxies = Array.isArray(profile.proxies)
+    ? ([...profile.proxies] as Array<Record<string, unknown>>)
+    : []
+  const existingNames = new Set(
+    proxies
+      .filter((p) => p && typeof p === 'object')
+      .map((p) => String(p.name || '').trim())
+      .filter(Boolean)
+  )
+
+  const injectedNames: string[] = []
+  const ensureSocksNode = (nodeName: string, targetUsername?: string): void => {
+    injectedNames.push(nodeName)
+    if (existingNames.has(nodeName)) {
+      return
+    }
+    existingNames.add(nodeName)
+    proxies.push({
+      name: nodeName,
+      type: 'socks5',
+      server: '127.0.0.1',
+      port: socksPort,
+      udp: true,
+      ...(targetUsername ? { username: targetUsername, password: '1' } : {})
+    })
+  }
+
+  // 1. Global smart auto-routing node
+  ensureSocksNode('TESSERA')
+
+  // 2. Per-decoder & per-decoder-group pinned nodes (strict single-decoder/group selection via RFC 1929 username)
+  const pinnedTargets: string[] = []
+  for (const dec of summary?.decoders || []) {
+    const t = dec.trim()
+    if (t && t.length <= 200 && !pinnedTargets.includes(t)) {
+      pinnedTargets.push(t)
+    }
+  }
+  for (const grp of summary?.groups || []) {
+    const t = grp.trim()
+    if (t && t.length <= 200 && !pinnedTargets.includes(t)) {
+      pinnedTargets.push(t)
+    }
+  }
+  for (const target of pinnedTargets) {
+    ensureSocksNode(`TESSERA-${target}`, target)
+  }
+
+  profile.proxies = proxies as unknown as IMihomoConfig['proxies']
+
+  if (Array.isArray(profile['proxy-groups'])) {
+    profile['proxy-groups'] = (profile['proxy-groups'] as Array<Record<string, unknown>>).map(
+      (grp) => {
+        if (!grp || typeof grp !== 'object') return grp
+        const gType = String(grp.type || '').toLowerCase()
+        if (!TESSERA_ELIGIBLE_GROUP_TYPES.has(gType) || !Array.isArray(grp.proxies)) {
+          return grp
+        }
+        const entries = grp.proxies.map((x) => String(x))
+        const hasSelectableNode = entries.some((x) => !BUILTIN_GROUP_TARGETS.has(x.toUpperCase()))
+        if (!hasSelectableNode) {
+          return grp
+        }
+        const toAppend = injectedNames.filter((n) => !entries.includes(n))
+        if (toAppend.length === 0) {
+          return grp
+        }
+        return {
+          ...grp,
+          proxies: [...entries, ...toAppend]
+        }
+      }
+    ) as unknown as IMihomoConfig['proxy-groups']
+  }
+}
+
 function filterManagedGatewayListeners(
   rawListeners: IMihomoConfig['listeners'],
   reservedPorts: Set<number>
@@ -201,7 +436,11 @@ function filterManagedGatewayListeners(
   )
 }
 
-function applyMihomoTproxyGatewayProfile(profile: IMihomoConfig, gwCfg: IGatewayConfig): void {
+function applyMihomoTproxyGatewayProfile(
+  profile: IMihomoConfig,
+  gwCfg: IGatewayConfig,
+  tesseraSummary?: Pick<ITesseraConfigSummary, 'domains'>
+): void {
   const userListeners = filterManagedGatewayListeners(profile.listeners, new Set([1080, 1081]))
   const nextListeners: Record<string, unknown>[] = [
     {
@@ -254,10 +493,23 @@ function applyMihomoTproxyGatewayProfile(profile: IMihomoConfig, gwCfg: IGateway
   const topology = gwCfg.topology?.trim() === 'standalone' ? 'standalone' : 'static_route'
   const fakeCidr = gwCfg.fake_cidr?.trim() || '7.0.0.0/8'
 
-  let fakeIpFilter = [...BASE_GATEWAY_FAKE_IP_FILTER]
+  const tesseraFakeIpDomains = gwCfg.tessera_enable
+    ? (tesseraSummary?.domains || [])
+        .map((d) => normalizeFakeIpDomainEntry(d))
+        .filter((d): d is string => Boolean(d))
+    : []
+
+  let fakeIpFilter = Array.from(new Set([...BASE_GATEWAY_FAKE_IP_FILTER, ...tesseraFakeIpDomains]))
   let nameserverPolicy = baseDns['nameserver-policy']
     ? { ...baseDns['nameserver-policy'] }
     : undefined
+
+  for (const dom of tesseraFakeIpDomains) {
+    nameserverPolicy = {
+      ...(nameserverPolicy || {}),
+      [dom]: trustedDns
+    }
+  }
 
   if (topology === 'standalone') {
     const cnDns = normalizeMihomoDnsServer(gwCfg.cn_dns || '', '223.5.5.5:53')
@@ -266,9 +518,7 @@ function applyMihomoTproxyGatewayProfile(profile: IMihomoConfig, gwCfg: IGateway
           .map((d) => normalizeFakeIpDomainEntry(String(d)))
           .filter((d): d is string => Boolean(d))
       : []
-    fakeIpFilter = Array.from(
-      new Set([...BASE_GATEWAY_FAKE_IP_FILTER, 'geosite:cn', ...customDomains])
-    )
+    fakeIpFilter = Array.from(new Set([...fakeIpFilter, 'geosite:cn', ...customDomains]))
     nameserverPolicy = {
       ...(nameserverPolicy || {}),
       'geosite:cn': cnDns
@@ -424,7 +674,26 @@ export async function generateProfile(
     // PPGW x Clash Party Gateway Sandbox Enforcement:
     // Lock routing-mark=255, tun.enable=false, redir/tproxy=0, and reserve gateway ports
     // so Clash Party mixed/socks/http listeners stay on 7890/7891/7892.
-    const reservedGatewayPorts = new Set([53, 80, 1079, 1080, 1081, 1082, 17880])
+    let gwCfg = DEFAULT_GATEWAY_CONFIG
+    try {
+      gwCfg = { ...DEFAULT_GATEWAY_CONFIG, ...(await agentGetGatewayConfig()) }
+    } catch {
+      // Fall back to default gateway config if agent state is unavailable
+    }
+
+    const reservedGatewayPorts = new Set([
+      53,
+      80,
+      1079,
+      1080,
+      1081,
+      1082,
+      10800,
+      17880,
+      19090,
+      Number(gwCfg.tessera_socks_port) || 10800,
+      Number(gwCfg.tessera_web_port) || 19090
+    ])
     if (profile['mixed-port'] && reservedGatewayPorts.has(Number(profile['mixed-port']))) {
       profile['mixed-port'] = 7890
     }
@@ -436,18 +705,17 @@ export async function generateProfile(
     }
     profile['routing-mark'] = 255
 
-    let gwCfg = DEFAULT_GATEWAY_CONFIG
-    try {
-      gwCfg = { ...DEFAULT_GATEWAY_CONFIG, ...(await agentGetGatewayConfig()) }
-    } catch {
-      // Fall back to default gateway config if agent state is unavailable
-    }
+    const tesseraSummary = gwCfg.tessera_enable
+      ? await resolveTesseraConfigSummary()
+      : { domains: [], decoders: [], groups: [] }
+
+    applyTesseraMihomoNode(profile, gwCfg, tesseraSummary)
 
     if (gwCfg.sniffbox_enable === false) {
       // Native Mihomo TPROXY takeover mode:
       // Expose 127.0.0.1:1081 tproxy (+ optional 0.0.0.0:1080 mixed), take over 0.0.0.0:53 DNS
       // aligned with topology/fake_cidr, and keep LAN source IPs intact for SRC-IP-CIDR rules.
-      applyMihomoTproxyGatewayProfile(profile, gwCfg)
+      applyMihomoTproxyGatewayProfile(profile, gwCfg, tesseraSummary)
     } else {
       // Sniffbox sandbox mode: inject loopback 127.0.0.1:1080 socks listener and keep :53 free.
       const userListeners = filterManagedGatewayListeners(profile.listeners, new Set([1080]))

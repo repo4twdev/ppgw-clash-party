@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync } from 'fs'
+import { accessSync, constants, existsSync, mkdirSync, renameSync } from 'fs'
 import path from 'path'
 import { is } from '@electron-toolkit/utils'
 import { app } from 'electron'
@@ -119,13 +119,42 @@ export function mihomoCoreDir(): string {
   return path.join(resourcesDir(), 'sidecar')
 }
 
+export function userMihomoCoreDir(): string {
+  return path.join(dataDir(), 'cores')
+}
+
+export function writableMihomoCoreDir(): string {
+  const isApplianceOrDocker =
+    process.env.PPGW_DOCKER === '1' ||
+    process.env.PPGW_HEADLESS === '1' ||
+    process.env.PPGW_KIOSK === '1' ||
+    process.env.PPGW_PURE_NODE === '1'
+  const bundledDir = mihomoCoreDir()
+  if (!isApplianceOrDocker) {
+    try {
+      accessSync(bundledDir, constants.W_OK)
+      return bundledDir
+    } catch {
+      // Bundled sidecar directory is read-only; fall back to user core directory
+    }
+  }
+  const userDir = userMihomoCoreDir()
+  mkdirSync(userDir, { recursive: true })
+  return userDir
+}
+
 export function mihomoCorePath(core: string): string {
   const isWin = process.platform === 'win32'
-  // 处理 Smart 内核
-  if (core === 'mihomo-smart') {
-    return path.join(mihomoCoreDir(), `mihomo-smart${isWin ? '.exe' : ''}`)
+  const fileName = `${core}${isWin ? '.exe' : ''}`
+  const userPath = path.join(userMihomoCoreDir(), fileName)
+  if (existsSync(userPath)) {
+    return userPath
   }
-  return path.join(mihomoCoreDir(), `${core}${isWin ? '.exe' : ''}`)
+  return path.join(mihomoCoreDir(), fileName)
+}
+
+export function hasInstalledMihomoCore(core: string): boolean {
+  return existsSync(mihomoCorePath(core))
 }
 
 export function appConfigPath(): string {

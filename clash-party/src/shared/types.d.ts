@@ -6,6 +6,7 @@ type SiderCardKey =
   | 'gateway'
   | 'sysnet'
   | 'sbweb'
+  | 'tessera'
   | 'appliance'
   | 'sysproxy'
   | 'tun'
@@ -71,6 +72,13 @@ interface IAppVersion {
 interface IMihomoVersion {
   version: string
   meta: boolean
+}
+
+interface IMihomoUpgradeResult {
+  upgraded: boolean
+  alreadyLatest?: boolean
+  version: string
+  core: string
 }
 
 interface IMihomoTrafficInfo {
@@ -378,6 +386,7 @@ interface IAppConfig {
   gatewayCardStatus?: CardStatus
   sysnetCardStatus?: CardStatus
   sbwebCardStatus?: CardStatus
+  tesseraCardStatus?: CardStatus
   applianceCardStatus?: CardStatus
   githubToken?: string
   gistAgeEncrypt?: boolean

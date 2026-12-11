@@ -10,7 +10,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,6 +96,30 @@ impl AgentEnv {
         self.resolve_path("/etc/ppgw/sniffbox_disabled")
     }
 
+    pub fn tessera_dir(&self) -> PathBuf {
+        self.resolve_path("/etc/ppgw/tessera")
+    }
+
+    pub fn tessera_config_path(&self) -> PathBuf {
+        self.resolve_path("/etc/ppgw/tessera/client.json")
+    }
+
+    pub fn legacy_tessera_config_path(&self) -> PathBuf {
+        self.resolve_path("/etc/ppgw/tessera.json")
+    }
+
+    pub fn tessera_env_path(&self) -> PathBuf {
+        self.resolve_path("/etc/ppgw/tessera.env")
+    }
+
+    pub fn tessera_enabled_marker_path(&self) -> PathBuf {
+        self.resolve_path("/etc/ppgw/tessera_enabled")
+    }
+
+    pub fn resolv_conf_path(&self) -> PathBuf {
+        self.resolve_path("/etc/resolv.conf")
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         for d in [
             self.ppgw_dir(),
@@ -111,7 +135,41 @@ impl AgentEnv {
                 let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o755));
             }
         }
+        let tdir = self.tessera_dir();
+        fs::create_dir_all(&tdir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tdir, fs::Permissions::from_mode(0o750));
+        }
+        let legacy_cfg = self.legacy_tessera_config_path();
+        let new_cfg = self.tessera_config_path();
+        if legacy_cfg.is_file() && !new_cfg.exists() {
+            let _ = fs::rename(&legacy_cfg, &new_cfg);
+        }
+        if !self.dry_run {
+            let _ = Command::new("chown")
+                .args(["-R", "tessera:tessera"])
+                .arg(&tdir)
+                .status();
+        }
         Ok(())
+    }
+
+    pub fn read_tessera_remote_domains(&self) -> Vec<String> {
+        self.read_tessera_config_summary().domains
+    }
+
+    pub fn read_tessera_config_summary(&self) -> TesseraConfigSummary {
+        let cfg_path = if self.tessera_config_path().is_file() {
+            self.tessera_config_path()
+        } else {
+            self.legacy_tessera_config_path()
+        };
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            return TesseraConfigSummary::default();
+        };
+        extract_tessera_summary_from_json(&raw)
     }
 
     pub fn load_gateway_config(&self) -> GatewayConfig {
@@ -177,6 +235,8 @@ impl AgentEnv {
                 }
             });
 
+        let tessera_meta = self.read_tessera_config_summary();
+
         SystemStatus {
             version: AGENT_VERSION.into(),
             hostname: read_trimmed("/etc/hostname").unwrap_or_else(|| "ppgw-gateway".into()),
@@ -191,6 +251,8 @@ impl AgentEnv {
             services: probe_services(self),
             gateway,
             network,
+            tessera_decoders: tessera_meta.decoders,
+            tessera_groups: tessera_meta.groups,
             dry_run: self.dry_run,
         }
     }
@@ -219,7 +281,7 @@ impl AgentEnv {
         }
         atomic_write(&self.direct_domains_path(), dom_txt.as_bytes())?;
 
-        // 3. Render & persist /etc/ppgw/ppgw.ini + sniffbox_disabled marker / running snapshot
+        // 3. Render & persist /etc/ppgw/ppgw.ini + sniffbox_disabled / tessera markers & configs
         let ini_text = render_ppgw_ini(&gw, ipv6_enabled);
         atomic_write(&self.ppgw_ini_path(), ini_text.as_bytes())?;
         if gw.sniffbox_enable {
@@ -229,6 +291,50 @@ impl AgentEnv {
         } else {
             atomic_write(&self.sniffbox_disabled_marker_path(), b"1\n")?;
             let _ = fs::remove_file(self.running_snapshot_path());
+        }
+
+        let tessera_ports_changed = gw.tessera_socks_port != prev.tessera_socks_port
+            || gw.tessera_web_port != prev.tessera_web_port;
+        if gw.tessera_enable {
+            atomic_write(&self.tessera_enabled_marker_path(), b"1\n")?;
+            let env_txt = format!(
+                "TESSERA_SOCKS_LISTEN=127.0.0.1:{}\nTESSERA_WEB_LISTEN=127.0.0.1:{}\n",
+                gw.tessera_socks_port, gw.tessera_web_port
+            );
+            atomic_write(&self.tessera_env_path(), env_txt.as_bytes())?;
+            let tessera_cfg = self.tessera_config_path();
+            if !tessera_cfg.exists() {
+                let standby = serde_json::json!({
+                    "socks5_listen": format!("127.0.0.1:{}", gw.tessera_socks_port),
+                    "web_listen": format!("127.0.0.1:{}", gw.tessera_web_port),
+                    "web_allow_iframe": true,
+                    "upstreams": [],
+                    "decoders": [],
+                    "routing": {
+                        "default_interactive": "",
+                        "default_bulk": "",
+                        "backup_decoder": "",
+                        "auto_bulk_threshold_mb": 16,
+                        "decoder_groups": [],
+                        "domain_rules": {}
+                    }
+                });
+                let pretty = serde_json::to_string_pretty(&standby).map_err(|e| e.to_string())?;
+                atomic_write(&tessera_cfg, pretty.as_bytes())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&tessera_cfg, fs::Permissions::from_mode(0o600));
+                }
+            }
+            if !self.dry_run {
+                let _ = Command::new("chown")
+                    .args(["-R", "tessera:tessera"])
+                    .arg(self.tessera_dir())
+                    .status();
+            }
+        } else {
+            let _ = fs::remove_file(self.tessera_enabled_marker_path());
         }
 
         // 4. Render & persist /etc/ppgw/nftables.conf
@@ -244,10 +350,26 @@ impl AgentEnv {
             .unwrap_or(1);
         let _ = atomic_write(&self.reload_marker_path(), format!("{now_ts}\n").as_bytes());
 
-        // 6. Execute kernel policy routing + nftables + sniffbox lifecycle orchestration when not in dry-run
+        // 6. Execute kernel policy routing + nftables + tessera/sniffbox lifecycle orchestration when not in dry-run
         if !self.dry_run {
             ensure_policy_routing();
             run_checked("/usr/sbin/nft", &["-f", &nft_path.to_string_lossy()])?;
+
+            if gw.tessera_enable {
+                let tessera_action = if !prev.tessera_enable || tessera_ports_changed {
+                    "restart"
+                } else {
+                    "start"
+                };
+                let _ = Command::new("systemctl")
+                    .args([tessera_action, "ppgw-tessera.service"])
+                    .status();
+            } else {
+                let _ = Command::new("systemctl")
+                    .args(["stop", "ppgw-tessera.service"])
+                    .status();
+                stop_process_by_comm("tessera-client");
+            }
 
             if !gw.sniffbox_enable {
                 // Stop synchronously so :53 / :1080 / :1081 are released before Mihomo reloads
@@ -294,7 +416,24 @@ impl AgentEnv {
             .map(|n| n.name.clone())
             .collect();
 
-        // Persist network.json & ipv6_enabled flag
+        if net.mode == "bridge" && net.bridge_nics.is_empty() && !phys.is_empty() {
+            let remaining_slaves = phys
+                .iter()
+                .filter(|nic| {
+                    !net.extra_uplinks
+                        .iter()
+                        .any(|u| u.interface.trim() == nic.as_str())
+                })
+                .count();
+            if remaining_slaves == 0 {
+                return Err(
+                    "bridge mode requires at least one physical NIC not assigned to extra_uplinks"
+                        .into(),
+                );
+            }
+        }
+
+        // Persist network.json, ipv6_enabled flag & clean upstream /etc/resolv.conf
         let net_json = serde_json::to_string_pretty(&net).map_err(|e| e.to_string())?;
         atomic_write(&self.network_json_path(), net_json.as_bytes())?;
         let ipv6_flag = if net.ipv6_mode != "disabled" || net.ula_enable {
@@ -303,8 +442,10 @@ impl AgentEnv {
             "0\n"
         };
         let _ = atomic_write(&self.resolve_path("/etc/ppgw/ipv6_enabled"), ipv6_flag.as_bytes());
+        let resolv_text = render_resolv_conf(&net);
+        let _ = write_resolv_conf(&self.resolv_conf_path(), resolv_text.as_bytes());
 
-        // Clean old 10-ppgw-* / 11-ppgw-* / 12-ppgw-* files in /etc/systemd/network
+        // Clean old 10-ppgw-* / 11-ppgw-* / 12-ppgw-* / 20-ppgw-uplink-* files in /etc/systemd/network
         let netd_dir = self.networkd_dir();
         if let Ok(entries) = fs::read_dir(&netd_dir) {
             for ent in entries.flatten() {
@@ -313,6 +454,7 @@ impl AgentEnv {
                 if s.starts_with("10-ppgw-")
                     || s.starts_with("11-ppgw-")
                     || s.starts_with("12-ppgw-")
+                    || s.starts_with("20-ppgw-uplink-")
                 {
                     let _ = fs::remove_file(ent.path());
                 }
@@ -347,6 +489,8 @@ impl AgentEnv {
                 "eth0".to_string()
             };
 
+            cleanup_stale_uplink_policy_routing(&net, &phys, &target_iface);
+
             let _ = Command::new("networkctl").arg("reload").status();
             let _ = Command::new("ip")
                 .args(["link", "set", "dev", &target_iface, "up"])
@@ -355,6 +499,19 @@ impl AgentEnv {
             let mut reconf_targets = phys.clone();
             if !reconf_targets.contains(&target_iface) {
                 reconf_targets.push(target_iface.clone());
+            }
+            for up in &net.extra_uplinks {
+                let iface = up.interface.trim();
+                if !iface.is_empty() {
+                    let _ = Command::new("ip")
+                        .args(["link", "set", "dev", iface, "up"])
+                        .status();
+                    let sysctl_key = format!("net.ipv4.conf.{iface}.rp_filter=0");
+                    let _ = Command::new("sysctl").args(["-w", &sysctl_key]).status();
+                    if !reconf_targets.iter().any(|x| x == iface) {
+                        reconf_targets.push(iface.to_string());
+                    }
+                }
             }
             if !reconf_targets.is_empty() {
                 let _ = Command::new("networkctl")
@@ -626,6 +783,21 @@ impl AgentEnv {
             }
         }
 
+        let legacy_cfg = self.legacy_tessera_config_path();
+        let new_cfg = self.tessera_config_path();
+        if legacy_cfg.is_file() && !new_cfg.exists() {
+            let _ = fs::rename(&legacy_cfg, &new_cfg);
+        }
+        if !self.dry_run {
+            let tdir = self.tessera_dir();
+            if tdir.exists() {
+                let _ = Command::new("chown")
+                    .args(["-R", "tessera:tessera"])
+                    .arg(&tdir)
+                    .status();
+            }
+        }
+
         // Re-apply restored gateway config
         let gw = self.load_gateway_config();
         self.apply_gateway(gw)?;
@@ -766,6 +938,91 @@ impl AgentEnv {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
+
+    pub fn grant_user_core_caps(&self, core: &str) -> Result<ApplyResult, String> {
+        let trimmed = core.trim();
+        if !matches!(
+            trimmed,
+            "mihomo" | "mihomo-smart" | "mihomo-alpha" | "mihomo-specific"
+        ) {
+            return Err(format!("unsupported core binary name {core:?}"));
+        }
+
+        let cores_dir = self.clash_party_user_data_dir().join("cores");
+        let dir_meta = fs::symlink_metadata(&cores_dir)
+            .map_err(|e| format!("cores directory unavailable {}: {e}", cores_dir.display()))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(format!(
+                "refusing non-directory or symlink cores path {}",
+                cores_dir.display()
+            ));
+        }
+
+        let core_path = cores_dir.join(trimmed);
+        let file_meta = fs::symlink_metadata(&core_path)
+            .map_err(|e| format!("core binary not found {}: {e}", core_path.display()))?;
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            return Err(format!(
+                "refusing symlink or non-regular core binary {}",
+                core_path.display()
+            ));
+        }
+
+        let mut header = [0u8; 4];
+        let mut f = fs::File::open(&core_path)
+            .map_err(|e| format!("open core binary {}: {e}", core_path.display()))?;
+        f.read_exact(&mut header)
+            .map_err(|e| format!("read core binary header {}: {e}", core_path.display()))?;
+        if &header != b"\x7fELF" {
+            return Err(format!(
+                "core binary {} is not a valid Linux ELF executable",
+                core_path.display()
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&core_path, fs::Permissions::from_mode(0o755));
+        }
+
+        if !self.dry_run {
+            let core_str = core_path.to_string_lossy().into_owned();
+            let _ = Command::new("chown")
+                .args(["root:mihomo", &core_str])
+                .status();
+            run_checked(
+                "setcap",
+                &[
+                    "cap_net_bind_service,cap_net_admin,cap_net_raw=+ep",
+                    &core_str,
+                ],
+            )?;
+        }
+
+        Ok(ApplyResult {
+            ok: true,
+            reload_type: "core_caps".into(),
+            message: format!("Granted Linux network capabilities to {trimmed}"),
+        })
+    }
+
+    pub fn reconcile_user_core_caps(&self) {
+        if self.dry_run {
+            return;
+        }
+        let cores_dir = self.clash_party_user_data_dir().join("cores");
+        if !cores_dir.is_dir() {
+            return;
+        }
+        for core in ["mihomo", "mihomo-smart", "mihomo-alpha", "mihomo-specific"] {
+            if cores_dir.join(core).is_file()
+                && let Err(e) = self.grant_user_core_caps(core)
+            {
+                tracing::warn!(core, error = %e, "failed to reconcile user core capabilities");
+            }
+        }
+    }
 }
 
 pub fn validate_readonly_nft_args(raw_args: &[String]) -> Result<Vec<String>, String> {
@@ -876,6 +1133,247 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
     }
     fs::rename(&tmp, path).map_err(|e| format!("rename -> {}: {e}", path.display()))
+}
+
+fn write_resolv_conf(path: &Path, data: &[u8]) -> Result<(), String> {
+    if atomic_write(path, data).is_ok() {
+        return Ok(());
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    fs::write(path, data).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+pub fn render_resolv_conf(net: &NetworkConfig) -> String {
+    let mut local_v4 = std::collections::HashSet::new();
+    let mut add_cidr = |raw: &str| {
+        let trimmed = raw.trim();
+        if let Ok(net_v4) = trimmed.parse::<ipnet::Ipv4Net>() {
+            local_v4.insert(net_v4.addr());
+        } else if let Ok(ip_v4) = trimmed.parse::<std::net::Ipv4Addr>() {
+            local_v4.insert(ip_v4);
+        }
+    };
+    add_cidr(&net.ipv4_address);
+    for ex in &net.extra_ipv4_addresses {
+        add_cidr(ex);
+    }
+    for up in &net.extra_uplinks {
+        add_cidr(&up.ipv4_address);
+    }
+
+    let mut servers: Vec<String> = Vec::new();
+    for raw in &net.ipv4_dns {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Ok(v4) = s.parse::<std::net::Ipv4Addr>() {
+            if v4.is_loopback() || v4.is_unspecified() || local_v4.contains(&v4) {
+                continue;
+            }
+            let canonical = v4.to_string();
+            if !servers.contains(&canonical) {
+                servers.push(canonical);
+            }
+        } else if let Ok(v6) = s.parse::<std::net::Ipv6Addr>() {
+            if v6.is_loopback() || v6.is_unspecified() {
+                continue;
+            }
+            let canonical = v6.to_string();
+            if !servers.contains(&canonical) {
+                servers.push(canonical);
+            }
+        }
+    }
+    if servers.is_empty() {
+        servers.push("223.5.5.5".into());
+        servers.push("119.29.29.29".into());
+    }
+
+    let mut out = String::from(
+        "# Auto-generated by sb-agent — upstream DNS for host processes (anti-FakeIP-loop)\n",
+    );
+    for srv in servers {
+        out.push_str(&format!("nameserver {srv}\n"));
+    }
+    out
+}
+
+fn extract_host_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest;
+    }
+    if let Some((before_slash, _)) = s.split_once('/') {
+        s = before_slash;
+    }
+    let host = if let Some(rest) = s.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if s.matches(':').count() == 1 {
+        s.rsplit_once(':').map(|(h, _)| h).unwrap_or(s)
+    } else {
+        s
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || !host.contains('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some(host)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TesseraConfigSummary {
+    pub domains: Vec<String>,
+    pub decoders: Vec<String>,
+    pub groups: Vec<String>,
+}
+
+pub fn extract_tessera_domains_from_json(raw: &str) -> Vec<String> {
+    extract_tessera_summary_from_json(raw).domains
+}
+
+pub fn extract_tessera_summary_from_json(raw: &str) -> TesseraConfigSummary {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return TesseraConfigSummary::default();
+    };
+    let mut dom_set = std::collections::BTreeSet::new();
+    let mut decoders = Vec::new();
+    let mut groups = Vec::new();
+    let mut push_opt = |v: Option<&str>| {
+        if let Some(s) = v
+            && let Some(dom) = extract_host_domain(s)
+        {
+            dom_set.insert(dom);
+        }
+    };
+    if let Some(upstreams) = val.get("upstreams").and_then(|u| u.as_array()) {
+        for u in upstreams {
+            push_opt(u.get("server").and_then(|x| x.as_str()));
+        }
+    }
+    if let Some(dec_arr) = val.get("decoders").and_then(|d| d.as_array()) {
+        for dec in dec_arr {
+            if let Some(name) = dec
+                .get("name")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !decoders.iter().any(|existing| existing == name)
+            {
+                decoders.push(name.to_string());
+            }
+            if let Some(paths) = dec.get("paths").and_then(|p| p.as_array()) {
+                for p in paths {
+                    push_opt(p.get("remote").and_then(|x| x.as_str()));
+                    if let Some(ct) = p.get("cover_tls") {
+                        push_opt(ct.get("server_name").and_then(|x| x.as_str()));
+                        push_opt(ct.get("ws_host").and_then(|x| x.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(grp_arr) = val
+        .get("routing")
+        .and_then(|r| r.get("decoder_groups"))
+        .and_then(|g| g.as_array())
+    {
+        for grp in grp_arr {
+            if let Some(name) = grp
+                .get("name")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !groups.iter().any(|existing| existing == name)
+            {
+                groups.push(name.to_string());
+            }
+        }
+    }
+    TesseraConfigSummary {
+        domains: dom_set.into_iter().collect(),
+        decoders,
+        groups,
+    }
+}
+
+fn cleanup_stale_uplink_policy_routing(
+    net: &NetworkConfig,
+    phys: &[String],
+    target_iface: &str,
+) {
+    let active_tables: std::collections::HashSet<u32> =
+        net.extra_uplinks.iter().map(|u| u.route_table).collect();
+
+    // Remove previously managed ip rules looking up tables 201..=250 (or priorities 1000..=1199)
+    if let Ok(out) = Command::new("ip").args(["-4", "rule", "show"]).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let Some((prio_raw, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let Ok(prio) = prio_raw.trim().parse::<u32>() else {
+                continue;
+            };
+            let mut rule_table: Option<u32> = None;
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            for win in tokens.windows(2) {
+                if (win[0] == "lookup" || win[0] == "table")
+                    && let Ok(tbl) = win[1].parse::<u32>()
+                {
+                    rule_table = Some(tbl);
+                }
+            }
+            let is_managed_uplink_rule =
+                (1000..=1199).contains(&prio) || rule_table.is_some_and(|t| (201..=250).contains(&t));
+            if is_managed_uplink_rule {
+                let prio_str = prio.to_string();
+                let _ = Command::new("ip")
+                    .args(["-4", "rule", "del", "pref", &prio_str])
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    for tbl in 201u32..=250u32 {
+        if !active_tables.contains(&tbl) {
+            let tbl_str = tbl.to_string();
+            let _ = Command::new("ip")
+                .args(["-4", "route", "flush", "table", &tbl_str])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    // Flush stale IPv4s from physical NICs that are no longer primary, enslaved to br0, or in extra_uplinks
+    let active_uplink_ifaces: std::collections::HashSet<&str> = net
+        .extra_uplinks
+        .iter()
+        .map(|u| u.interface.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for nic in phys {
+        if nic == target_iface || active_uplink_ifaces.contains(nic.as_str()) {
+            continue;
+        }
+        let enslaved_to_br0 = net.mode == "bridge"
+            && (net.bridge_nics.is_empty() || net.bridge_nics.iter().any(|b| b.trim() == nic));
+        if enslaved_to_br0 || net.mode == "single" {
+            let _ = Command::new("ip")
+                .args(["-4", "addr", "flush", "dev", nic])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 fn bring_physical_nics_up() {
@@ -995,13 +1493,30 @@ fn stop_process_by_comm(target_comm: &str) {
 fn is_transient_user_data_entry(name: &str) -> bool {
     matches!(
         name,
-        "work" | "test" | "cache" | "logs" | "substore" | ".factory-reset" | "auth"
+        "work"
+            | "test"
+            | "cache"
+            | "logs"
+            | "cores"
+            | "core-hooks"
+            | "substore"
+            | ".factory-reset"
+            | "auth"
     )
 }
 
 fn probe_services(env: &AgentEnv) -> ServiceStates {
     let sniffbox_running = proc_exists(&["sniffbox"]);
-    let mihomo_running = proc_exists(&["mihomo-smart", "mihomo", "mihomo-alpha", "clash", "clash-meta"]);
+    let mihomo_running = proc_exists(&[
+        "mihomo-smart",
+        "mihomo",
+        "mihomo-alpha",
+        "mihomo-specific",
+        "clash",
+        "clash-meta",
+    ]);
+    let tessera_installed = env.resolve_path("/usr/local/bin/tessera-client").is_file();
+    let tessera_running = proc_exists(&["tessera-client"]);
     let ssh_running = proc_exists(&["sshd"]);
     let ssh_enabled = fs::read_to_string(env.resolve_path("/etc/ppgw/ssh_enabled"))
         .map(|s| s.trim() == "1")
@@ -1009,6 +1524,8 @@ fn probe_services(env: &AgentEnv) -> ServiceStates {
     ServiceStates {
         sniffbox_running,
         mihomo_running,
+        tessera_running,
+        tessera_installed,
         ssh_enabled,
         ssh_running,
     }
@@ -1390,5 +1907,105 @@ mod tests {
         assert!(restored_user.join("sub-store-data/sub-store.json").is_file());
         assert!(!restored_user.join("substore/sub-store.bundle.js").exists());
         assert!(!restored_user.join("cache/CacheData").exists());
+    }
+
+    #[test]
+    fn grant_user_core_caps_validates_name_symlink_and_elf_magic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = AgentEnv {
+            root_dir: tmp.path().to_path_buf(),
+            dry_run: true,
+        };
+        let cores_dir = env.clash_party_user_data_dir().join("cores");
+        fs::create_dir_all(&cores_dir).unwrap();
+
+        assert!(env.grant_user_core_caps("bad-core").is_err());
+
+        let non_elf = cores_dir.join("mihomo");
+        fs::write(&non_elf, b"not-an-elf").unwrap();
+        assert!(env.grant_user_core_caps("mihomo").is_err());
+
+        let valid_elf = cores_dir.join("mihomo-smart");
+        fs::write(&valid_elf, b"\x7fELF-dummy-binary").unwrap();
+        let res = env.grant_user_core_caps("mihomo-smart").unwrap();
+        assert!(res.ok);
+        assert_eq!(res.reload_type, "core_caps");
+    }
+
+    #[test]
+    fn tessera_dir_resolv_conf_and_domain_extraction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = AgentEnv {
+            root_dir: tmp.path().to_path_buf(),
+            dry_run: true,
+        };
+
+        let mut gw = GatewayConfig::default();
+        gw.tessera_enable = true;
+        gw.tessera_socks_port = 10800;
+        gw.tessera_web_port = 19090;
+        env.apply_gateway(gw).unwrap();
+
+        assert!(env.tessera_dir().is_dir());
+        assert!(env.tessera_config_path().is_file());
+        let env_txt = fs::read_to_string(env.tessera_env_path()).unwrap();
+        assert!(env_txt.contains("TESSERA_SOCKS_LISTEN=127.0.0.1:10800"));
+        assert!(env_txt.contains("TESSERA_WEB_LISTEN=127.0.0.1:19090"));
+
+        fs::write(
+            env.tessera_config_path(),
+            r#"{
+              "upstreams": [{"name": "u1", "server": "ss-entry.example.org:8388"}],
+              "decoders": [{
+                "name": "hk",
+                "paths": [{
+                  "remote": "104.16.132.229:443",
+                  "cover_tls": {
+                    "server_name": "HK-Edge.YourDomain.com",
+                    "ws_host": "cdn-assets.yourdomain.com:443"
+                  }
+                }, {
+                  "remote": "usw-vps.example.com:3478"
+                }]
+              }, {
+                "name": "jp",
+                "paths": [{"remote": "198.51.100.10:443"}]
+              }],
+              "routing": {
+                "decoder_groups": [{"name": "asia-pool", "members": [{"decoder": "hk"}]}]
+              }
+            }"#,
+        )
+        .unwrap();
+        let summary = env.read_tessera_config_summary();
+        assert_eq!(summary.decoders, vec!["hk".to_string(), "jp".to_string()]);
+        assert_eq!(summary.groups, vec!["asia-pool".to_string()]);
+        assert_eq!(
+            summary.domains,
+            vec![
+                "cdn-assets.yourdomain.com".to_string(),
+                "hk-edge.yourdomain.com".to_string(),
+                "ss-entry.example.org".to_string(),
+                "usw-vps.example.com".to_string(),
+            ]
+        );
+
+        let mut net = NetworkConfig::default();
+        net.ipv4_mode = "static".into();
+        net.ipv4_address = "192.168.1.2/24".into();
+        net.extra_ipv4_addresses = vec!["192.168.1.51/24".into()];
+        net.ipv4_dns = vec![
+            "127.0.0.1".into(),
+            "127.0.0.11".into(),
+            "192.168.1.2".into(),
+            "192.168.1.51".into(),
+            "223.5.5.5".into(),
+        ];
+        env.apply_network(net).unwrap();
+        let resolv = fs::read_to_string(env.resolv_conf_path()).unwrap();
+        assert!(!resolv.contains("127.0.0."));
+        assert!(!resolv.contains("192.168.1.2"));
+        assert!(!resolv.contains("192.168.1.51"));
+        assert!(resolv.contains("nameserver 223.5.5.5"));
     }
 }

@@ -17,7 +17,12 @@ import {
 } from '../../shared/appConfig'
 
 const isDockerMode = process.env.PPGW_DOCKER === '1'
-const DOCKER_HIDDEN_SIDER_CARDS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb'])
+const isHeadlessGateway =
+  isDockerMode ||
+  process.env.PPGW_HEADLESS === '1' ||
+  process.env.PPGW_KIOSK === '1' ||
+  process.env.PPGW_PURE_NODE === '1'
+const DOCKER_HIDDEN_SIDER_CARDS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb', 'tessera'])
 
 export const defaultConfig: IAppConfig = {
   useSubStore: true,
@@ -118,8 +123,8 @@ export const defaultControledMihomoConfig: Partial<IMihomoConfig> = {
   'allow-lan': isDockerMode,
   'unified-delay': true,
   'tcp-concurrent': false,
-  'log-level': 'info',
-  'find-process-mode': 'strict',
+  'log-level': isHeadlessGateway ? 'warning' : 'info',
+  'find-process-mode': isHeadlessGateway ? 'off' : 'strict',
   'bind-address': '*',
   'lan-allowed-ips': DEFAULT_MIHOMO_LAN_ALLOWED_IPS,
   'lan-disallowed-ips': [],

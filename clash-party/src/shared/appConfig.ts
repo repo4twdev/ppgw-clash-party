@@ -22,6 +22,7 @@ export const DEFAULT_SIDER_ORDER: SiderCardKey[] = [
   'gateway',
   'sysnet',
   'sbweb',
+  'tessera',
   'appliance',
   'profile',
   'proxy',

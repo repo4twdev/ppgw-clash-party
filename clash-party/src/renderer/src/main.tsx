@@ -65,7 +65,8 @@ const WebRootGate: React.FC = () => {
         Boolean(st.dockerMode) &&
         (currentHash.startsWith('#/gateway') ||
           currentHash.startsWith('#/sysnet') ||
-          currentHash.startsWith('#/sbweb'))
+          currentHash.startsWith('#/sbweb') ||
+          currentHash.startsWith('#/tessera'))
       if (!currentHash || currentHash === '#/' || isHiddenDockerHash) {
         window.history.replaceState(null, '', st.dockerMode ? '#/proxies' : '#/gateway')
       }

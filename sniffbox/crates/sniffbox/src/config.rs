@@ -324,12 +324,16 @@ impl Default for InboundProxyCfg {
 pub enum OutboundMode {
     #[default]
     Mihomo,
+    Tessera,
     #[cfg(test)]
     DirectTest,
 }
 impl OutboundMode {
-    pub fn parse(_s: &str) -> Self {
-        Self::Mihomo
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tessera" => Self::Tessera,
+            _ => Self::Mihomo,
+        }
     }
 
     pub fn via_clash(self) -> bool {
@@ -1284,9 +1288,11 @@ mod tests {
     #[test]
     fn outbound_mode_parse() {
         assert_eq!(OutboundMode::parse("mihomo"), OutboundMode::Mihomo);
+        assert_eq!(OutboundMode::parse("tessera"), OutboundMode::Tessera);
         assert_eq!(OutboundMode::parse("yaml"), OutboundMode::Mihomo);
         assert_eq!(OutboundMode::parse("whatever"), OutboundMode::Mihomo);
         assert!(OutboundMode::Mihomo.via_clash());
+        assert!(!OutboundMode::Tessera.via_clash());
         assert!(!OutboundMode::DirectTest.via_clash());
     }
 

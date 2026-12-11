@@ -1,12 +1,38 @@
 type WebEventListener = (channel: string, args: unknown[]) => void
+type SubscriberChangeListener = (count: number) => void
 
 const listeners = new Set<WebEventListener>()
+const subscriberChangeListeners = new Set<SubscriberChangeListener>()
 const cachedEvents = new Map<string, unknown[]>()
 
-export function subscribeWebEvents(listener: WebEventListener): () => void {
-  listeners.add(listener)
+function notifySubscriberCountChanged(): void {
+  const count = listeners.size
+  for (const listener of subscriberChangeListeners) {
+    try {
+      listener(count)
+    } catch {
+      // ignore subscriber change listener errors
+    }
+  }
+}
+
+export function onWebEventSubscribersChange(listener: SubscriberChangeListener): () => void {
+  subscriberChangeListeners.add(listener)
   return () => {
-    listeners.delete(listener)
+    subscriberChangeListeners.delete(listener)
+  }
+}
+
+export function subscribeWebEvents(listener: WebEventListener): () => void {
+  const prevSize = listeners.size
+  listeners.add(listener)
+  if (listeners.size !== prevSize) {
+    notifySubscriberCountChanged()
+  }
+  return () => {
+    if (listeners.delete(listener)) {
+      notifySubscriberCountChanged()
+    }
   }
 }
 

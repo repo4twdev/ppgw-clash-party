@@ -23,7 +23,6 @@ import SettingItem from '@renderer/components/base/base-setting-item'
 import { isValidListenAddress, getError, isValid } from '@renderer/utils/validate'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { useControledMihomoConfig } from '@renderer/hooks/use-controled-mihomo-config'
-import { platform } from '@renderer/utils/init'
 import { FaNetworkWired } from 'react-icons/fa'
 import {
   IoMdCloudDownload,
@@ -42,7 +41,8 @@ import {
   fetchMihomoTags,
   installSpecificMihomoCore,
   clearMihomoVersionCache,
-  mihomoUpgradeUI
+  mihomoUpgradeUI,
+  mihomoSmartFlushCache
 } from '@renderer/utils/ipc'
 import React, { useState, useEffect } from 'react'
 import InterfaceModal from '@renderer/components/mihomo/interface-modal'
@@ -160,6 +160,7 @@ const Mihomo: React.FC = () => {
   const [skipAuthPrefixesInput, setSkipAuthPrefixesInput] = useState(skipAuthPrefixes)
   const [lgbmUrlInput, setLgbmUrlInput] = useState(lgbmUrl)
   const [upgrading, setUpgrading] = useState(false)
+  const [flushingSmartCache, setFlushingSmartCache] = useState(false)
   const [lanOpen, setLanOpen] = useState(false)
   const { isOpen, onOpen, onClose } = useDisclosure()
   const [tags, setTags] = useState<{ name: string; zipball_url: string; tarball_url: string }[]>([])
@@ -244,14 +245,41 @@ const Mihomo: React.FC = () => {
     }
   }
 
+  const extractErrorMessage = (error: unknown): string => {
+    if (error instanceof Error) return error.message
+    if (typeof error === 'string') return error
+    if (error && typeof error === 'object' && 'message' in error) {
+      return String((error as { message: unknown }).message)
+    }
+    return String(error)
+  }
+
   const handleConfigChangeWithRestart = async (key: string, value: unknown) => {
+    const previousCore = core
     try {
       await patchAppConfig({ [key]: value })
       await restartCore()
     } catch (e) {
-      const errorMessage = e instanceof Error ? e.message : String(e)
+      const errorMessage = extractErrorMessage(e)
+      if (
+        key === 'core' &&
+        (value === 'mihomo-alpha' || value === 'mihomo' || value === 'mihomo-smart') &&
+        errorMessage.includes('ENOENT')
+      ) {
+        try {
+          setUpgrading(true)
+          await mihomoUpgrade(value)
+          toast.success(t('mihomo.coreUpgradeSuccessWeb'))
+          return
+        } catch (downloadErr) {
+          await patchAppConfig({ core: previousCore }).catch(() => {})
+          await showError(extractErrorMessage(downloadErr), t('mihomo.error.installCoreFailed'))
+          return
+        } finally {
+          setUpgrading(false)
+        }
+      }
       console.error('Core restart failed:', errorMessage)
-
       await showError(errorMessage, t('mihomo.error.profileCheckFailed'))
     } finally {
       PubSub.publish('mihomo-core-changed')
@@ -295,10 +323,11 @@ const Mihomo: React.FC = () => {
       onClose()
 
       // 通知用户
-      new Notification(t('mihomo.coreUpgradeSuccess'))
+      PubSub.publish('mihomo-core-changed')
+      toast.success(t('mihomo.coreUpgradeSuccessWeb'))
     } catch (error) {
       console.error('Failed to install specific core:', error)
-      toast.error(t('mihomo.error.installCoreFailed'))
+      toast.error(extractErrorMessage(error), t('mihomo.error.installCoreFailed'))
     } finally {
       setInstalling(false)
     }
@@ -422,20 +451,22 @@ const Mihomo: React.FC = () => {
                     onPress={async () => {
                       try {
                         setUpgrading(true)
-                        await mihomoUpgrade()
-                        setTimeout(() => {
-                          PubSub.publish('mihomo-core-changed')
-                        }, 2000)
-                        if (platform !== 'win32') {
-                          new Notification(t('mihomo.coreAuthLost'), {
-                            body: t('mihomo.coreUpgradeSuccess')
-                          })
+                        const result = await mihomoUpgrade()
+                        PubSub.publish('mihomo-core-changed')
+                        if (result?.alreadyLatest) {
+                          toast.info(t('mihomo.alreadyLatestVersion'))
+                        } else {
+                          const msg = result?.version
+                            ? `${t('mihomo.coreUpgradeSuccessWeb')} (${result.version})`
+                            : t('mihomo.coreUpgradeSuccessWeb')
+                          toast.success(msg)
                         }
                       } catch (e) {
-                        if (typeof e === 'string' && e.includes('already using latest version')) {
-                          new Notification(t('mihomo.alreadyLatestVersion'))
+                        const message = extractErrorMessage(e)
+                        if (message.includes('already using latest version')) {
+                          toast.info(t('mihomo.alreadyLatestVersion'))
                         } else {
-                          toast.error(String(e))
+                          toast.error(message)
                         }
                       } finally {
                         setUpgrading(false)
@@ -630,6 +661,7 @@ const Mihomo: React.FC = () => {
                       </Tooltip>
                     </div>
                   }
+                  divider
                 >
                   <div className="flex w-[60%]">
                     {lgbmUrlInput !== lgbmUrl && (
@@ -646,6 +678,41 @@ const Mihomo: React.FC = () => {
                     )}
                     <Input size="sm" value={lgbmUrlInput} onValueChange={setLgbmUrlInput} />
                   </div>
+                </SettingItem>
+
+                <SettingItem
+                  title={
+                    <div className="flex items-center gap-2">
+                      <span>{t('mihomo.smartFlushCache')}</span>
+                      <Tooltip
+                        content={t('mihomo.smartFlushCacheTooltip')}
+                        placement="top"
+                        className="max-w-xs"
+                      >
+                        <IoMdInformationCircleOutline className="text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300 cursor-help" />
+                      </Tooltip>
+                    </div>
+                  }
+                >
+                  <Button
+                    size="sm"
+                    variant="flat"
+                    color="warning"
+                    isLoading={flushingSmartCache}
+                    onPress={async () => {
+                      setFlushingSmartCache(true)
+                      try {
+                        await mihomoSmartFlushCache()
+                        toast.success(t('mihomo.smartFlushCacheSuccess'))
+                      } catch (e) {
+                        toast.error(extractErrorMessage(e), t('mihomo.smartFlushCacheFailed'))
+                      } finally {
+                        setFlushingSmartCache(false)
+                      }
+                    }}
+                  >
+                    {t('mihomo.smartFlushCacheAction')}
+                  </Button>
                 </SettingItem>
               </>
             )}

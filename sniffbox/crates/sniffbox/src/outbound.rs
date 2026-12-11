@@ -75,7 +75,7 @@ impl Outbound {
         };
         let ob = &cfg.outbound;
         match ob.mode {
-            OutboundMode::Mihomo => {
+            OutboundMode::Mihomo | OutboundMode::Tessera => {
                 let target = ob.upstream.unwrap_or(cfg.socks5.server);
                 let auth = ob.auth.clone().map(Arc::new);
                 Arc::new(Outbound::Socks5(Arc::new(SocksPool::with_auth(
@@ -514,6 +514,23 @@ mod tests {
         let ob = Outbound::build(&cfg);
         let pool = ob.socks5_pool().unwrap();
         assert_eq!(pool.target(), "127.0.0.1:1080".parse().unwrap());
+        assert!(pool.auth().is_none());
+    }
+
+    #[tokio::test]
+    async fn tessera_mode_targets_configured_socks_upstream() {
+        let target: SocketAddr = "127.0.0.1:10800".parse().unwrap();
+        let cfg = cfg_with_outbound(
+            OutboundCfg {
+                mode: OutboundMode::Tessera,
+                upstream: Some(target),
+                ..Default::default()
+            },
+            "127.0.0.1:1080".parse().unwrap(),
+        );
+        let ob = Outbound::build(&cfg);
+        let pool = ob.socks5_pool().unwrap();
+        assert_eq!(pool.target(), target);
         assert!(pool.auth().is_none());
     }
 }

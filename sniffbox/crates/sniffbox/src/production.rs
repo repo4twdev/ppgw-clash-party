@@ -75,8 +75,21 @@ fn build(p: &PpgwIni) -> Config {
         tune_rps: p.bool("tune_rps").unwrap_or(true),
     };
 
+    let backend = p
+        .str("sniffbox_backend")
+        .map(OutboundMode::parse)
+        .unwrap_or(OutboundMode::Mihomo);
+    let tessera_socks = p
+        .socket("tessera_socks")
+        .unwrap_or_else(|| "127.0.0.1:10800".parse().unwrap());
+    let socks_server = if backend == OutboundMode::Tessera {
+        tessera_socks
+    } else {
+        "127.0.0.1:1080".parse().unwrap()
+    };
+
     let socks5 = SocksCfg {
-        server: "127.0.0.1:1080".parse().unwrap(),
+        server: socks_server,
         pool_min,
         pool_max,
         pool_idle: Duration::from_secs(300),
@@ -136,10 +149,20 @@ fn build(p: &PpgwIni) -> Config {
         udp: p.bool("udp_enable").unwrap_or(false),
     };
 
+    let tessera_target_auth = p
+        .str("tessera_target")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 255)
+        .map(|target| (target.to_string(), "1".to_string()));
+
     let outbound = OutboundCfg {
-        mode: OutboundMode::Mihomo,
-        upstream: None,
-        auth: None,
+        mode: backend,
+        upstream: (backend == OutboundMode::Tessera).then_some(tessera_socks),
+        auth: if backend == OutboundMode::Tessera {
+            tessera_target_auth
+        } else {
+            None
+        },
         resolver: DnsResolverCfg {
             server: p.dns_resolver(),
         },
@@ -622,5 +645,24 @@ mod tests {
         assert_eq!(build(&p).web.password, "hunter2");
 
         assert_eq!(build(&PpgwIni::default()).web.password, "");
+    }
+
+    #[test]
+    fn tessera_backend_maps_from_ppgw_ini() {
+        let p = ppgw(
+            "sniffbox_backend=\"tessera\"\ntessera_socks=\"127.0.0.1:10805\"\ntessera_target=\"jp\"\n",
+        );
+        let cfg = build(&p);
+        assert_eq!(cfg.outbound.mode, OutboundMode::Tessera);
+        assert!(!cfg.outbound.mode.via_clash());
+        assert_eq!(
+            cfg.outbound.upstream,
+            Some("127.0.0.1:10805".parse().unwrap())
+        );
+        assert_eq!(cfg.outbound.auth, Some(("jp".into(), "1".into())));
+        assert_eq!(cfg.socks5.server, "127.0.0.1:10805".parse().unwrap());
+
+        let auto_cfg = build(&ppgw("sniffbox_backend=\"tessera\"\ntessera_target=\"\"\n"));
+        assert!(auto_cfg.outbound.auth.is_none());
     }
 }

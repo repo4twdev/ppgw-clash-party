@@ -11,6 +11,7 @@ const EXE = path.join(EXE_DIR, 'Electron')
 let packaged = false
 let portable = false
 let appName = 'mihomo-party'
+const existingPaths = new Set<string>()
 const paths: Record<string, string> = {}
 const setPath = vi.fn((name: string, value: string) => {
   paths[name] = value
@@ -25,6 +26,7 @@ vi.mock('electron', () => ({
       return packaged
     },
     getPath: (name: string) => paths[name],
+    getAppPath: () => path.join(path.sep, 'opt', 'clash-party'),
     setPath,
     setName,
     getName: () => appName
@@ -35,7 +37,8 @@ vi.mock('fs', async (importOriginal) => {
   const original = await importOriginal<typeof import('fs')>()
   return {
     ...original,
-    existsSync: (value: string) => portable && path.basename(value) === 'PORTABLE'
+    existsSync: (value: string) =>
+      (portable && path.basename(value) === 'PORTABLE') || existingPaths.has(value)
   }
 })
 
@@ -45,6 +48,7 @@ beforeEach(() => {
   packaged = false
   portable = false
   appName = 'mihomo-party'
+  existingPaths.clear()
   Object.assign(paths, {
     appData: APP_DATA,
     userData: path.join(APP_DATA, 'mihomo-party'),
@@ -87,5 +91,25 @@ describe('configureAppPaths', () => {
     expect(paths.userData).toBe(path.join(EXE_DIR, 'data'))
     expect(paths.sessionData).toBe(path.join(EXE_DIR, 'data', 'cache'))
     expect(setPath).toHaveBeenLastCalledWith('sessionData', path.join(EXE_DIR, 'data', 'cache'))
+  })
+
+  it('prefers user-downloaded core binaries over bundled sidecars', async () => {
+    packaged = true
+    const { userMihomoCoreDir, mihomoCoreDir, mihomoCorePath, hasInstalledMihomoCore } =
+      await import('./dirs')
+    const ext = process.platform === 'win32' ? '.exe' : ''
+    const userSmart = path.join(userMihomoCoreDir(), `mihomo-smart${ext}`)
+    const bundledMihomo = path.join(mihomoCoreDir(), `mihomo${ext}`)
+
+    expect(mihomoCorePath('mihomo-smart')).toBe(path.join(mihomoCoreDir(), `mihomo-smart${ext}`))
+    expect(hasInstalledMihomoCore('mihomo-smart')).toBe(false)
+
+    existingPaths.add(userSmart)
+    existingPaths.add(bundledMihomo)
+
+    expect(mihomoCorePath('mihomo-smart')).toBe(userSmart)
+    expect(mihomoCorePath('mihomo')).toBe(bundledMihomo)
+    expect(hasInstalledMihomoCore('mihomo-smart')).toBe(true)
+    expect(hasInstalledMihomoCore('mihomo')).toBe(true)
   })
 })
