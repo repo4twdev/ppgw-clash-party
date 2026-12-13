@@ -5,6 +5,7 @@ import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
 import { getSiderCardClassName } from '@renderer/utils/sider'
+import { isDockerRuntime } from '@renderer/utils/webIpc'
 import React from 'react'
 import { useTranslation } from 'react-i18next'
 import SiderItem from './sider-item'
@@ -18,7 +19,8 @@ const TesseraCard: React.FC<Props> = (props) => {
   const { t } = useTranslation()
   const { appConfig } = useAppConfig()
   const { iconOnly, expanded } = props
-  const { tesseraCardStatus = 'col-span-1', disableAnimations = false } = appConfig || {}
+  const defaultStatus = isDockerRuntime() ? 'col-span-2' : 'col-span-1'
+  const { tesseraCardStatus = defaultStatus, disableAnimations = false } = appConfig || {}
   const location = useLocation()
   const match = location.pathname.includes('/tessera')
   const {

@@ -71,6 +71,11 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            TESSERA_REPO=${{ secrets.TESSERA_TOKEN != '' && 'https://github.com/repo4twdev/tessera.git' || '' }}
+            TESSERA_REF=${{ vars.TESSERA_REF || 'main' }}
+          secrets: |
+            tessera_token=${{ secrets.TESSERA_TOKEN }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

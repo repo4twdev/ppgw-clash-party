@@ -142,10 +142,26 @@ export async function getLocalState(): Promise<LocalState> {
     published: mergeDraft(value.published, base.published)
   }
 }
+export async function getManagedTesseraLocalContext() {
+  try {
+    const { resolveActiveTesseraRuntimeContext } = await import('../core/factory')
+    if (typeof resolveActiveTesseraRuntimeContext !== 'function') return null
+    return await resolveActiveTesseraRuntimeContext()
+  } catch {
+    return null
+  }
+}
+
 export async function saveLocalState(state: LocalState): Promise<void> {
   await mkdir(mihomoWorkDir(), { recursive: true })
   const profileId = await activeLocalProfileId()
-  const result = compileLocalConfig(await resolveLocalDraft(state.draft), await getSharedConfig())
+  const tesseraCtx = await getManagedTesseraLocalContext()
+  const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
+  const result = compileLocalConfig(
+    await resolveLocalDraft(state.draft),
+    await getSharedConfig(),
+    extraOutbounds
+  )
   if (result.errors.length) throw new Error(result.errors.join('\n'))
   await mkdir(path.dirname(profilePath(profileId)), { recursive: true })
   await atomicWriteFile(profilePath(profileId), result.yaml, { encoding: 'utf8' })
@@ -161,9 +177,12 @@ export async function compileAndWriteLocal(
   shared?: LocalSharedConfig
 ): Promise<LocalPreview> {
   const effectiveShared = shared ?? (await getSharedConfig())
+  const tesseraCtx = await getManagedTesseraLocalContext()
+  const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
   const result = compileLocalConfig(
     await resolveLocalDraft(publish ? state.published : state.draft),
-    effectiveShared
+    effectiveShared,
+    extraOutbounds
   )
   if (result.errors.length) return result
   await mkdir(mihomoWorkDir(), { recursive: true })
@@ -184,6 +203,8 @@ export async function commitLocalState(
 ): Promise<LocalPreview> {
   const previousShared = await getSharedConfig()
   const shared = structuredClone(options.shared ?? previousShared)
+  const tesseraCtx = await getManagedTesseraLocalContext()
+  const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
   const removed: RemovedLocalResources = {
     outbounds: new Set(),
     providers: new Set(),
@@ -195,8 +216,8 @@ export async function commitLocalState(
     const before = await resolveLocalDraft(state[key])
     const after = await resolveLocalDraft(next[key])
     const changes = removedLocalResources(
-      compileLocalConfig(before, shared),
-      compileLocalConfig(after, shared),
+      compileLocalConfig(before, shared, extraOutbounds),
+      compileLocalConfig(after, shared, extraOutbounds),
       before,
       after
     )
@@ -211,7 +232,11 @@ export async function commitLocalState(
     }
     cleanupLocalConfig(shared, removed)
   }
-  const result = compileLocalConfig(await resolveLocalDraft(next.published), shared)
+  const result = compileLocalConfig(
+    await resolveLocalDraft(next.published),
+    shared,
+    extraOutbounds
+  )
   if (result.errors.length) return result
   const [{ getAppConfig }, { checkProfileConfig }, { mihomoHotReloadConfig }] = await Promise.all([
     import('../config/app'),
@@ -223,7 +248,14 @@ export async function commitLocalState(
   const candidate = path.join(mihomoWorkDir(), '.local-candidate.yaml')
   await mkdir(mihomoWorkDir(), { recursive: true })
   try {
-    await atomicWriteFile(candidate, result.yaml, { encoding: 'utf8' })
+    let candidateYaml = result.yaml
+    if (tesseraCtx?.enabled) {
+      const { applyTesseraMihomoNode } = await import('../core/factory')
+      const candidateObj = (parse(result.yaml) || {}) as IMihomoConfig
+      applyTesseraMihomoNode(candidateObj, tesseraCtx.gwCfg, tesseraCtx.summary)
+      candidateYaml = stringify(candidateObj)
+    }
+    await atomicWriteFile(candidate, candidateYaml, { encoding: 'utf8' })
     await checkProfileConfig(candidate, appConfig.core, undefined, {
       workDir: mihomoWorkDir(),
       timeoutMs: 30000

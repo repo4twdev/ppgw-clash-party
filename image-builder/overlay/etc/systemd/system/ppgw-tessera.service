@@ -13,8 +13,9 @@ CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 LimitNOFILE=1048576
 Environment=TESSERA_SOCKS_LISTEN=127.0.0.1:10800
 Environment=TESSERA_WEB_LISTEN=127.0.0.1:19090
+Environment=TESSERA_SOCKS_PASSWORD=
 EnvironmentFile=-/etc/ppgw/tessera.env
-ExecStart=/usr/local/bin/tessera-client -c /etc/ppgw/tessera/client.json -socks5 ${TESSERA_SOCKS_LISTEN} -web ${TESSERA_WEB_LISTEN} -web-allow-iframe
+ExecStart=/usr/local/bin/tessera-client -c /etc/ppgw/tessera/client.json -socks5 ${TESSERA_SOCKS_LISTEN} -socks5-skip-loopback-auth -web ${TESSERA_WEB_LISTEN} -web-allow-iframe
 Restart=on-failure
 RestartSec=2
 

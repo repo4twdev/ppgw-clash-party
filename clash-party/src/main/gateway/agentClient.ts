@@ -4,7 +4,7 @@ import os from 'os'
 import path from 'path'
 import { promisify } from 'util'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises'
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises'
 import {
   DEFAULT_GATEWAY_CONFIG,
   DEFAULT_NETWORK_CONFIG,
@@ -15,6 +15,12 @@ import {
   type ISshRequest,
   type ISystemStatus
 } from '../../shared/gateway'
+
+export interface ITesseraConfigSummary {
+  domains: string[]
+  decoders: string[]
+  groups: string[]
+}
 
 const execFilePromise = promisify(execFile)
 const TRANSIENT_DATA_ENTRIES = new Set([
@@ -62,7 +68,7 @@ function writeFallbackJson<T>(fileName: string, data: T): void {
   writeFileSync(p, JSON.stringify(data, null, 2), 'utf-8')
 }
 
-function collectFallbackStatus(): ISystemStatus {
+async function collectFallbackStatus(): Promise<ISystemStatus> {
   const gateway = readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
   const network = readFallbackJson<INetworkConfig>('network.json', DEFAULT_NETWORK_CONFIG)
   const ifaces = os.networkInterfaces()
@@ -98,6 +104,25 @@ function collectFallbackStatus(): ISystemStatus {
   }
 
   const docker = isDockerMode()
+  let tesseraRunning = false
+  let tesseraInstalled = existsSync('/usr/local/bin/tessera-client')
+  let tesseraMeta: ITesseraConfigSummary = { domains: [], decoders: [], groups: [] }
+  if (docker) {
+    try {
+      const {
+        getDockerTesseraBinPath,
+        isDockerTesseraRunning,
+        readTesseraConfigSummary,
+        resolveTesseraConfigPath
+      } = await import('./dockerTessera')
+      tesseraRunning = isDockerTesseraRunning()
+      tesseraInstalled = existsSync(getDockerTesseraBinPath())
+      tesseraMeta = readTesseraConfigSummary(resolveTesseraConfigPath())
+    } catch {
+      // ignore if electron dirs unavailable in isolated unit tests
+    }
+  }
+
   return {
     version: process.env.PPGW_APP_VERSION || (docker ? '0.1.0' : '0.1.0-dev'),
     hostname: os.hostname(),
@@ -112,15 +137,15 @@ function collectFallbackStatus(): ISystemStatus {
     services: {
       sniffbox_running: false,
       mihomo_running: existsSync(process.env.PPGW_MIHOMO_SOCK || '/tmp/ppgw-mihomo.sock'),
-      tessera_running: false,
-      tessera_installed: existsSync('/usr/local/bin/tessera-client'),
+      tessera_running: tesseraRunning,
+      tessera_installed: tesseraInstalled,
       ssh_enabled: false,
       ssh_running: false
     },
     gateway,
     network,
-    tessera_decoders: [],
-    tessera_groups: [],
+    tessera_decoders: tesseraMeta.decoders,
+    tessera_groups: tesseraMeta.groups,
     dry_run: !docker,
     docker_mode: docker
   }
@@ -215,7 +240,30 @@ function isSocketMissingError(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EACCES'
 }
 
+function validateFallbackGatewayConfig(cfg: IGatewayConfig): void {
+  const socksPort = Number(cfg.tessera_socks_port)
+  const webPort = Number(cfg.tessera_web_port)
+  if (!Number.isInteger(socksPort) || socksPort < 1 || socksPort > 65535) {
+    throw new Error('tessera_socks_port must be an integer between 1 and 65535')
+  }
+  if (!Number.isInteger(webPort) || webPort < 1 || webPort > 65535) {
+    throw new Error('tessera_web_port must be an integer between 1 and 65535')
+  }
+  if (socksPort === webPort) {
+    throw new Error('tessera_socks_port and tessera_web_port must be different')
+  }
+  if (typeof cfg.tessera_socks_password === 'string') {
+    if (Buffer.byteLength(cfg.tessera_socks_password, 'utf8') > 255) {
+      throw new Error('tessera_socks_password must be <= 255 bytes')
+    }
+    if (/[\r\n\0]/.test(cfg.tessera_socks_password)) {
+      throw new Error('tessera_socks_password must not contain control characters')
+    }
+  }
+}
+
 function saveFallbackGatewayConfig(cfg: IGatewayConfig): IApplyResult {
+  validateFallbackGatewayConfig(cfg)
   const prev = readFallbackJson<IGatewayConfig>('gateway.json', DEFAULT_GATEWAY_CONFIG)
   const cold =
     prev.sniffbox_enable !== cfg.sniffbox_enable ||
@@ -245,7 +293,7 @@ function saveFallbackGatewayConfig(cfg: IGatewayConfig): IApplyResult {
 
 export async function agentGetStatus(): Promise<ISystemStatus> {
   if (isDockerMode()) {
-    return collectFallbackStatus()
+    return await collectFallbackStatus()
   }
   try {
     const res = await agentJson<ISystemStatus>('GET', '/v1/status')
@@ -255,7 +303,7 @@ export async function agentGetStatus(): Promise<ISystemStatus> {
     }
   } catch (err) {
     if (isSocketMissingError(err)) {
-      return collectFallbackStatus()
+      return await collectFallbackStatus()
     }
     throw err
   }
@@ -276,15 +324,14 @@ export async function agentGetGatewayConfig(): Promise<IGatewayConfig> {
   }
 }
 
-export interface ITesseraConfigSummary {
-  domains: string[]
-  decoders: string[]
-  groups: string[]
-}
-
 export async function agentGetTesseraSummary(): Promise<ITesseraConfigSummary> {
   if (isDockerMode()) {
-    return { domains: [], decoders: [], groups: [] }
+    try {
+      const { readTesseraConfigSummary, resolveTesseraConfigPath } = await import('./dockerTessera')
+      return readTesseraConfigSummary(resolveTesseraConfigPath())
+    } catch {
+      return { domains: [], decoders: [], groups: [] }
+    }
   }
   try {
     const res = await agentJson<{
@@ -448,6 +495,10 @@ async function reloadInMemoryConfigsAndRestartCore(wasRunning?: boolean): Promis
     getOverrideConfig(true),
     getPluginConfig(true)
   ])
+  if (isDockerMode()) {
+    const { syncDockerTesseraProcess } = await import('./dockerTessera')
+    await syncDockerTesseraProcess().catch(() => {})
+  }
   const { hasCoreProcess, restartCore } = await import('../core/manager')
   if (wasRunning || hasCoreProcess()) {
     await restartCore(true)
@@ -520,6 +571,10 @@ async function importBackupLocal(tarGz: Buffer): Promise<IApplyResult> {
 
     const { dataDir } = await import('../utils/dirs')
     const targetDataDir = dataDir()
+    if (isDockerMode()) {
+      const { stopDockerTesseraProcess } = await import('./dockerTessera')
+      await stopDockerTesseraProcess().catch(() => {})
+    }
     await copyDirectorySafe(sourceDataDir, targetDataDir, TRANSIENT_DATA_ENTRIES)
 
     const authFromDocker = path.join(dockerSourceData, 'auth', 'gateway.json')
@@ -531,6 +586,21 @@ async function importBackupLocal(tarGz: Buffer): Promise<IApplyResult> {
         : null
     if (gatewaySource) {
       await cp(gatewaySource, path.join(getFallbackDir(), 'gateway.json'), { force: true })
+    }
+
+    const dockerTesseraRestored = existsSync(path.join(dockerSourceData, 'tessera', 'client.json'))
+    const applianceTesseraCfg = path.join(extractDir, 'etc', 'ppgw', 'tessera', 'client.json')
+    const legacyApplianceTesseraCfg = path.join(extractDir, 'etc', 'ppgw', 'tessera.json')
+    const applianceTesseraSrc = existsSync(applianceTesseraCfg)
+      ? applianceTesseraCfg
+      : existsSync(legacyApplianceTesseraCfg)
+        ? legacyApplianceTesseraCfg
+        : null
+    if (!dockerTesseraRestored && applianceTesseraSrc) {
+      const targetTesseraCfg = path.join(targetDataDir, 'tessera', 'client.json')
+      await mkdir(path.dirname(targetTesseraCfg), { recursive: true })
+      await cp(applianceTesseraSrc, targetTesseraCfg, { force: true })
+      await chmod(targetTesseraCfg, 0o600).catch(() => {})
     }
 
     await reloadInMemoryConfigsAndRestartCore()
@@ -551,6 +621,9 @@ async function factoryResetLocal(): Promise<IApplyResult> {
 
   const { stopSubStoreServer } = await import('../resolve/subStore')
   await stopSubStoreServer().catch(() => {})
+
+  const { stopDockerTesseraProcess } = await import('./dockerTessera')
+  await stopDockerTesseraProcess().catch(() => {})
 
   const { hasCoreProcess, stopCore } = await import('../core/manager')
   const wasRunning = hasCoreProcess()
@@ -577,6 +650,7 @@ async function factoryResetLocal(): Promise<IApplyResult> {
     'themes',
     'plugin-vault',
     'sub-store-data',
+    'tessera',
     path.join('work', 'config.yaml')
   ]
   await Promise.all(

@@ -12,6 +12,14 @@ services:
       - "8081:8080/tcp" # Web Console (:8080)
       - "7890:7890/tcp" # Mixed SOCKS5 + HTTP Proxy (TCP)
       - "7890:7890/udp" # Mixed SOCKS5 UDP Associate
+      # Optional: expose built-in TESSERA SOCKS5 to LAN (enable "局域网 SOCKS5" in TESSERA UI)
+      # - "10800:10800/tcp"
+      # - "10800:10800/udp"
+    # Optional: to let TESSERA bind host multi-NIC / multi-IP egress directly:
+    # network_mode: host
+    # cap_add:
+    #   - NET_RAW
+    #   - NET_ADMIN
     volumes:
       - ./data:/data
     environment:

@@ -18,7 +18,7 @@ const GatewayCard: React.FC<Props> = (props) => {
   const { t } = useTranslation()
   const { appConfig } = useAppConfig()
   const { iconOnly, expanded } = props
-  const { gatewayCardStatus = 'col-span-2', disableAnimations = false } = appConfig || {}
+  const { gatewayCardStatus = 'col-span-1', disableAnimations = false } = appConfig || {}
   const location = useLocation()
   const match = location.pathname.includes('/gateway')
   const {
@@ -78,19 +78,21 @@ const GatewayCard: React.FC<Props> = (props) => {
                 className={`${match ? 'text-primary-foreground' : 'text-foreground'} text-[24px] font-bold`}
               />
             </Button>
-            <Chip
-              size="sm"
-              variant="flat"
-              color={match ? 'default' : 'success'}
-              className="pointer-events-none text-[11px]"
-            >
-              TPROXY
-            </Chip>
+            {gatewayCardStatus === 'col-span-2' && (
+              <Chip
+                size="sm"
+                variant="flat"
+                color={match ? 'default' : 'success'}
+                className="pointer-events-none text-[11px]"
+              >
+                TPROXY
+              </Chip>
+            )}
           </div>
         </CardBody>
         <CardFooter className="pt-1">
           <h3
-            className={`text-md font-bold text-ellipsis whitespace-nowrap overflow-hidden ${match ? 'text-primary-foreground' : 'text-foreground'}`}
+            className={`${gatewayCardStatus === 'col-span-1' ? 'text-sm' : 'text-md'} font-bold text-ellipsis whitespace-nowrap overflow-hidden ${match ? 'text-primary-foreground' : 'text-foreground'}`}
           >
             {t('sider.cards.gateway')}
           </h3>

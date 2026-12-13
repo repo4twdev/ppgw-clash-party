@@ -24,3 +24,6 @@ image-builder/dist/
 # OS & editor files
 .DS_Store
 *.log
+
+# Temporary staged TESSERA binaries during docker build
+docker/tessera-bin/tessera-client-*

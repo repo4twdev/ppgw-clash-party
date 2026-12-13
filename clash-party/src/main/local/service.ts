@@ -27,7 +27,8 @@ import {
   saveLocalState,
   compileAndWriteLocal,
   isLocalProfileActive,
-  localWriteQueue
+  localWriteQueue,
+  getManagedTesseraLocalContext
 } from './store'
 import { compileLocalConfig, type LocalSharedConfig } from './compiler'
 import { patchLocalDraft } from './patch'
@@ -209,8 +210,16 @@ async function fetchSubscriptionProxies(url: string): Promise<Record<string, unk
     const { resolveSubStoreProfileUrl } = await import('../resolve/subStore')
     effectiveUrl = (await resolveSubStoreProfileUrl(effectiveUrl, true)) || effectiveUrl
   }
-  if (!/^https?:$/i.test(new URL(effectiveUrl).protocol)) throw new Error('订阅地址必须使用 http(s)')
-  const response = await axios.get<string>(effectiveUrl, { responseType: 'text', timeout: 30000 })
+  const parsedUrl = new URL(effectiveUrl)
+  if (!/^https?:$/i.test(parsedUrl.protocol)) throw new Error('订阅地址必须使用 http(s)')
+  const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(
+    parsedUrl.hostname.toLowerCase()
+  )
+  const response = await axios.get<string>(effectiveUrl, {
+    responseType: 'text',
+    timeout: 30000,
+    ...(isLoopback ? { proxy: false as const } : {})
+  })
   const { yamlMaxAliasCount } = await getAppConfig()
   const proxies = extractProxies(parse(response.data, { maxAliasCount: yamlMaxAliasCount }))
   if (proxies.length === 0) throw new Error('订阅中没有找到 proxies 节点')
@@ -219,9 +228,12 @@ async function fetchSubscriptionProxies(url: string): Promise<Record<string, unk
 export async function previewLocalConfig(): Promise<LocalPreview> {
   const state = await getLocalState()
   const shared = await getSharedConfig()
+  const tesseraCtx = await getManagedTesseraLocalContext()
+  const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
   return compileLocalConfig(
     await resolveLocalDraft(applySharedModules(state.draft, shared)),
-    shared
+    shared,
+    extraOutbounds
   )
 }
 export async function getLocalConfig() {
@@ -268,19 +280,21 @@ export async function saveLocalDraft(draft: LocalDraft): Promise<LocalPreview> {
   return localWriteQueue.run(async () => {
     const state = await getLocalState()
     const shared = await getSharedConfig()
+    const tesseraCtx = await getManagedTesseraLocalContext()
+    const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
     let nextDraft = applySharedModules(draft, shared)
     const before = await resolveLocalDraft(state.draft)
     const after = await resolveLocalDraft(nextDraft)
     const removed = removedLocalResources(
-      compileLocalConfig(before, shared),
-      compileLocalConfig(after, shared),
+      compileLocalConfig(before, shared, extraOutbounds),
+      compileLocalConfig(after, shared, extraOutbounds),
       before,
       after
     )
     if (Object.values(removed).some((names) => names.size))
       nextDraft = cleanupLocalDraft(after, removed)
     await saveLocalState({ ...state, draft: nextDraft, published: structuredClone(nextDraft) })
-    return compileLocalConfig(await resolveLocalDraft(nextDraft), shared)
+    return compileLocalConfig(await resolveLocalDraft(nextDraft), shared, extraOutbounds)
   })
 }
 export async function publishLocalConfig(draft?: LocalDraft): Promise<LocalPreview> {
@@ -321,7 +335,13 @@ export async function compileLocalRuntime(): Promise<LocalPreview> {
 
 export async function getLocalRulesEditor(): Promise<LocalRuleEditor> {
   const { draft } = await getLocalState()
-  const preview = compileLocalConfig(await resolveLocalDraft(draft), await getSharedConfig())
+  const tesseraCtx = await getManagedTesseraLocalContext()
+  const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
+  const preview = compileLocalConfig(
+    await resolveLocalDraft(draft),
+    await getSharedConfig(),
+    extraOutbounds
+  )
   const subRules = parse(draft.modules['sub-rules'])
   return {
     rules: readLocalRules(draft),
@@ -383,7 +403,9 @@ export async function getLocalProxyGroup(name?: string): Promise<LocalProxyGroup
       : groups.find((group) => group.name === name)
   if (!group) throw new Error(`找不到代理组：${name}`)
   const draft = await resolveLocalDraft(state.draft)
-  const preview = compileLocalConfig(draft, await getSharedConfig())
+  const tesseraCtx = await getManagedTesseraLocalContext()
+  const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
+  const preview = compileLocalConfig(draft, await getSharedConfig(), extraOutbounds)
   const config = parse(preview.yaml) as LocalObject
   const outboundDetails: LocalProxyGroupEditor['outboundDetails'] = {
     DIRECT: { type: 'Direct' },
@@ -392,6 +414,16 @@ export async function getLocalProxyGroup(name?: string): Promise<LocalProxyGroup
     PASS: { type: 'Pass' },
     'PASS-RULE': { type: 'PassRule' },
     COMPATIBLE: { type: 'Compatible' }
+  }
+  if (tesseraCtx?.enabled) {
+    for (const outName of tesseraCtx.plan.allOutbounds) {
+      if (!outboundDetails[outName]) {
+        outboundDetails[outName] = {
+          type: outName === tesseraCtx.plan.groupName ? 'select' : 'socks5',
+          source: 'TESSERA'
+        }
+      }
+    }
   }
   const sources = new Map<string, string>()
   for (const source of draft.sources) {
@@ -761,8 +793,14 @@ export async function refreshLocalSource(id: string): Promise<LocalPreview> {
         item.id === id ? { ...item, proxies, updated: Date.now() } : item
       )
     }
+    const tesseraCtx = await getManagedTesseraLocalContext()
+    const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
     await saveLocalState({ ...state, draft, published: structuredClone(draft) })
-    return compileLocalConfig(await resolveLocalDraft(draft), await getSharedConfig())
+    return compileLocalConfig(
+      await resolveLocalDraft(draft),
+      await getSharedConfig(),
+      extraOutbounds
+    )
   })
 }
 export async function removeLocalSource(id: string): Promise<LocalPreview> {

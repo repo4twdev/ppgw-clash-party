@@ -354,7 +354,11 @@ async function migrateSiderOrder(): Promise<void> {
   const {
     siderOrder = [],
     lastSelectedSiderCard,
-    subStoreSiderPlacedNextToUsage
+    subStoreSiderPlacedNextToUsage,
+    gatewaySiderCompactLayoutMigrated,
+    dockerTesseraSiderAdded,
+    gatewayCardStatus,
+    tesseraCardStatus
   } = await getAppConfig()
   const patch: Partial<IAppConfig> = {}
   let nextSiderOrder = [...siderOrder]
@@ -377,10 +381,34 @@ async function migrateSiderOrder(): Promise<void> {
     }
     patch.subStoreSiderPlacedNextToUsage = true
   }
+  if (!gatewaySiderCompactLayoutMigrated) {
+    if (process.env.PPGW_DOCKER !== '1' && !nextSiderOrder.includes('tessera')) {
+      const sbwebIdx = nextSiderOrder.indexOf('sbweb')
+      if (sbwebIdx !== -1) {
+        nextSiderOrder.splice(sbwebIdx + 1, 0, 'tessera')
+      }
+    }
+    if (nextSiderOrder.includes('appliance')) {
+      nextSiderOrder = [...nextSiderOrder.filter((item) => item !== 'appliance'), 'appliance']
+    }
+    if (!gatewayCardStatus || gatewayCardStatus === 'col-span-2') {
+      patch.gatewayCardStatus = 'col-span-1'
+    }
+    patch.gatewaySiderCompactLayoutMigrated = true
+  }
   if (process.env.PPGW_DOCKER === '1') {
-    const dockerHidden = new Set(['gateway', 'sysnet', 'sbweb', 'tessera'])
+    const dockerHidden = new Set(['gateway', 'sysnet', 'sbweb'])
     if (nextSiderOrder.some((item) => dockerHidden.has(item))) {
       nextSiderOrder = nextSiderOrder.filter((item) => !dockerHidden.has(item))
+    }
+    if (!dockerTesseraSiderAdded) {
+      if (!nextSiderOrder.includes('tessera')) {
+        nextSiderOrder.unshift('tessera')
+      }
+      if (!tesseraCardStatus || tesseraCardStatus === 'col-span-1') {
+        patch.tesseraCardStatus = 'col-span-2'
+      }
+      patch.dockerTesseraSiderAdded = true
     }
     if (lastSelectedSiderCard && dockerHidden.has(lastSelectedSiderCard as string)) {
       patch.lastSelectedSiderCard = 'proxy'

@@ -173,16 +173,34 @@ async function getTesseraWebPortSafe(): Promise<number> {
   return cachedTesseraWebPort || 19090
 }
 
+let tesseraReloadTimer: NodeJS.Timeout | null = null
+
 function triggerMihomoReloadAfterTesseraConfigSave(): void {
-  if (!cachedTesseraEnable) return
-  if (cachedSniffboxEnable !== false && !cachedTesseraMihomoNode) return
-  import('../core/manager')
-    .then(({ hasCoreProcess, restartCore }) => {
-      if (hasCoreProcess()) {
-        void restartCore().catch(() => {})
+  cachedAdminCidrAt = 0
+  if (tesseraReloadTimer) {
+    clearTimeout(tesseraReloadTimer)
+  }
+  tesseraReloadTimer = setTimeout(() => {
+    tesseraReloadTimer = null
+    void (async () => {
+      await refreshGatewayWebCacheIfNeeded()
+      if (!cachedTesseraEnable) return
+      if ((process.env.PPGW_DOCKER === '1' || cachedSniffboxEnable !== false) && !cachedTesseraMihomoNode) {
+        return
       }
-    })
-    .catch(() => {})
+      const [{ hasCoreProcess, restartCore }, { mihomoHotReloadConfig }] = await Promise.all([
+        import('../core/manager'),
+        import('../core/mihomoApi')
+      ])
+      if (!hasCoreProcess()) return
+      try {
+        await mihomoHotReloadConfig()
+      } catch {
+        await restartCore().catch(() => {})
+      }
+    })().catch(() => {})
+  }, 350)
+  tesseraReloadTimer.unref?.()
 }
 
 function createKioskTokenExchangeMiddleware(basePrefix: string) {
@@ -372,24 +390,24 @@ export async function startWebServer(options: StartWebServerOptions): Promise<ht
         proxySbWebHttp(req, res)
       }
     )
-
-    // 4a-2. Reverse proxy TESSERA client web UI (/tessera/*) -> loopback 127.0.0.1:<tessera_web_port>
-    app.get('/api/tessera/health', requireAuth, async (_req: Request, res: Response) => {
-      const portOverride = await getTesseraWebPortSafe()
-      const health = await checkTesseraWebHealth(portOverride)
-      res.json(health)
-    })
-
-    app.use('/tessera', createKioskTokenExchangeMiddleware('/tessera'))
-    app.use('/tessera', requireAuth, (req: Request, res: Response) => {
-      proxyTesseraHttp(
-        req,
-        res,
-        cachedTesseraWebPort || 19090,
-        triggerMihomoReloadAfterTesseraConfigSave
-      )
-    })
   }
+
+  // 4a-2. Reverse proxy TESSERA client web UI (/tessera/*) -> loopback 127.0.0.1:<tessera_web_port> (Kiosk, Web & Docker)
+  app.get('/api/tessera/health', requireAuth, async (_req: Request, res: Response) => {
+    const portOverride = await getTesseraWebPortSafe()
+    const health = await checkTesseraWebHealth(portOverride)
+    res.json(health)
+  })
+
+  app.use('/tessera', createKioskTokenExchangeMiddleware('/tessera'))
+  app.use('/tessera', requireAuth, (req: Request, res: Response) => {
+    proxyTesseraHttp(
+      req,
+      res,
+      cachedTesseraWebPort || 19090,
+      triggerMihomoReloadAfterTesseraConfigSave
+    )
+  })
 
   // 4b. Sub-Store Frontend & Backend reverse proxy (works across Kiosk, Web & Docker)
   app.get('/api/substore/health', requireAuth, async (_req: Request, res: Response) => {

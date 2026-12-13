@@ -563,6 +563,16 @@ function isSubStoreUrlShape(url: string | undefined): boolean {
   )
 }
 
+function isLoopbackTesseraProxiesUrl(url: string | undefined): boolean {
+  if (!url || !isLoopbackHttpUrl(url)) return false
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, '')
+    return pathname.endsWith('/api/clash/proxies')
+  } catch {
+    return false
+  }
+}
+
 function normalizeAxiosHeaders(headers: AxiosResponse['headers']): Record<string, string> {
   const normalized: Record<string, string> = {}
   Object.entries(headers as Record<string, unknown>).forEach(([key, value]) => {
@@ -630,7 +640,7 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
       }
     | false = false
 
-  if (useProxy && mixedPort !== 0) {
+  if (useProxy && mixedPort !== 0 && !isLoopbackHttpUrl(requestUrl)) {
     proxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
   }
 
@@ -796,7 +806,11 @@ export async function createProfile(
     // When a Sub-Store subscription (or pure-node subscription) is used as a standalone Profile
     // rather than a Local Config node source, synthesize base PROXY/AUTO/FINAL groups + rules
     // if missing so Smart Core Override and rule-mode routing work immediately out of the box.
-    if (isSubStore && !options?.isLocalSource && !newItem.ageSecretKey) {
+    if (
+      (isSubStore || isLoopbackTesseraProxiesUrl(profileUrl)) &&
+      !options?.isLocalSource &&
+      !newItem.ageSecretKey
+    ) {
       data = completeStandalonePureProxiesYaml(data, yamlMaxAliasCount)
     }
 
@@ -985,12 +999,20 @@ export async function validateProfileCandidate(
         : undefined
     const isLocalSource = Boolean(localState && isLinkedLocalSource(localState, item))
     if (isLocalSource) {
-      const [{ compileLocalConfig }, { resolveLocalDraft }, { getLocalState }] = await Promise.all([
+      const [
+        { compileLocalConfig },
+        { resolveLocalDraft },
+        { getLocalState, getManagedTesseraLocalContext }
+      ] = await Promise.all([
         import('../local/compiler'),
         import('../local/subscriptions'),
         import('../local/store')
       ])
-      const state = await getLocalState()
+      const [state, tesseraCtx] = await Promise.all([
+        getLocalState(),
+        getManagedTesseraLocalContext()
+      ])
+      const extraOutbounds = tesseraCtx?.enabled ? tesseraCtx.plan.allOutbounds : []
       const draft = await resolveLocalDraft(state.published, { item, config: baseProfile })
       if (!draft.sources.some((source) => source.profileId === item.id && source.mode !== 'http')) {
         draft.sources.push({
@@ -1002,9 +1024,18 @@ export async function validateProfileCandidate(
           proxies: (baseProfile?.proxies || []) as Record<string, unknown>[]
         })
       }
-      const result = compileLocalConfig(draft, await getControledMihomoConfig())
+      const result = compileLocalConfig(draft, await getControledMihomoConfig(), extraOutbounds)
       if (result.errors.length) throw new Error(result.errors.join('\n'))
-      await atomicWriteFile(candidatePath, result.yaml, { encoding: 'utf8' })
+      let candidateYaml = result.yaml
+      if (tesseraCtx?.enabled) {
+        const { applyTesseraMihomoNode } = await import('../core/factory')
+        if (typeof applyTesseraMihomoNode === 'function') {
+          const candidateObj = (parse(result.yaml) || {}) as IMihomoConfig
+          applyTesseraMihomoNode(candidateObj, tesseraCtx.gwCfg, tesseraCtx.summary)
+          candidateYaml = stringify(candidateObj)
+        }
+      }
+      await atomicWriteFile(candidatePath, candidateYaml, { encoding: 'utf8' })
       await checkProfileConfig(candidatePath, core, undefined, opts)
       return
     }

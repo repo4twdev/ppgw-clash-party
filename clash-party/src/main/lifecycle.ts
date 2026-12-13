@@ -111,6 +111,14 @@ export function setupAppLifecycle(): void {
       }
 
       const cleanupTasks: Promise<unknown>[] = [stopCoreForExit(), closeTrafficUsage()]
+      if (process.env.PPGW_DOCKER === '1') {
+        cleanupTasks.push(
+          (async () => {
+            const { stopDockerTesseraProcess } = await import('./gateway/dockerTessera')
+            await stopDockerTesseraProcess()
+          })()
+        )
+      }
       if (process.platform === 'darwin') {
         cleanupTasks.push(
           triggerSysProxy(false, { helperTimeout: 750, force: true }).then(() => {

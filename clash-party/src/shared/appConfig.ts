@@ -23,7 +23,6 @@ export const DEFAULT_SIDER_ORDER: SiderCardKey[] = [
   'sysnet',
   'sbweb',
   'tessera',
-  'appliance',
   'profile',
   'proxy',
   'rule',
@@ -36,7 +35,8 @@ export const DEFAULT_SIDER_ORDER: SiderCardKey[] = [
   'log',
   'network',
   'usage',
-  'substore'
+  'substore',
+  'appliance'
 ]
 
 export const DEFAULT_NETWORK_INFO_CARD_ORDER: NetworkInfoCardKey[] = ['ip', 'topology', 'latency']

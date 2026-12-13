@@ -12,6 +12,8 @@ export interface IGatewayConfig {
   tessera_target: string
   tessera_enable: boolean
   tessera_mihomo_node: boolean
+  tessera_allow_lan: boolean
+  tessera_socks_password: string
   tessera_socks_port: number
   tessera_web_port: number
   topology: GatewayTopology
@@ -137,6 +139,8 @@ export const DEFAULT_GATEWAY_CONFIG: IGatewayConfig = {
   tessera_target: '',
   tessera_enable: false,
   tessera_mihomo_node: true,
+  tessera_allow_lan: false,
+  tessera_socks_password: '',
   tessera_socks_port: 10800,
   tessera_web_port: 19090,
   topology: 'static_route',

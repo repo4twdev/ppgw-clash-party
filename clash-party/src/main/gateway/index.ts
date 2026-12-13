@@ -54,6 +54,15 @@ export async function gatewayGetConfig(): Promise<IGatewayConfig> {
   return await agentGetGatewayConfig()
 }
 
+async function notifyGatewayWebCacheInvalidated(): Promise<void> {
+  try {
+    const { invalidateWebAclCache } = await import('../webserver')
+    invalidateWebAclCache()
+  } catch {
+    // Web server module may be uninitialized in CLI/test contexts
+  }
+}
+
 export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promise<IApplyResult> {
   const current: IGatewayConfig = {
     ...DEFAULT_GATEWAY_CONFIG,
@@ -70,7 +79,22 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
   }
 
   if (isDockerMode()) {
-    return await agentApplyGatewayConfig(merged)
+    const res = await agentApplyGatewayConfig(merged)
+    await notifyGatewayWebCacheInvalidated()
+    const { syncDockerTesseraProcess } = await import('./dockerTessera')
+    await syncDockerTesseraProcess(merged)
+    if (res.ok && hasTesseraMihomoImpactChanged(current, merged)) {
+      const { hasCoreProcess, restartCore } = await import('../core/manager')
+      if (hasCoreProcess()) {
+        try {
+          const { mihomoHotReloadConfig } = await import('../core/mihomoApi')
+          await mihomoHotReloadConfig()
+        } catch {
+          await restartCore(true)
+        }
+      }
+    }
+    return res
   }
 
   const prevSb = current.sniffbox_enable !== false
@@ -87,6 +111,7 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
     let res: IApplyResult
     try {
       res = await agentApplyGatewayConfig(merged)
+      await notifyGatewayWebCacheInvalidated()
     } finally {
       if (wasRunning) {
         const readiness = await startCore()
@@ -104,6 +129,7 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
     // Direction B: Sniffbox -> Mihomo TPROXY
     // sb-agent synchronously stops sniffbox & updates nftables before Mihomo binds :53 & :1081.
     const res = await agentApplyGatewayConfig(merged)
+    await notifyGatewayWebCacheInvalidated()
     if (res.ok && hasCoreProcess()) {
       await restartCore(true)
     }
@@ -113,6 +139,7 @@ export async function gatewayApplyConfig(patch: Partial<IGatewayConfig>): Promis
   }
 
   const res = await agentApplyGatewayConfig(merged)
+  await notifyGatewayWebCacheInvalidated()
   if (!res.ok || !hasCoreProcess()) {
     return res
   }

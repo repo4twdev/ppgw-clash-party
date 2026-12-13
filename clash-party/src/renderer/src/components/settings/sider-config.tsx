@@ -1,27 +1,10 @@
 import SettingCard from '@renderer/components/base/base-setting-card'
 import SettingItem from '@renderer/components/base/base-setting-item'
 import { useAppConfig } from '@renderer/hooks/use-app-config'
+import { isDockerRuntime } from '@renderer/utils/webIpc'
 import { Radio, RadioGroup } from '@heroui/react'
 import { useTranslation } from 'react-i18next'
 import type { FC } from 'react'
-
-const titleMap: Record<string, string> = {
-  sysproxyCardStatus: 'sider.cards.systemProxy',
-  tunCardStatus: 'sider.cards.tun',
-  profileCardStatus: 'sider.cards.profiles',
-  proxyCardStatus: 'sider.cards.proxies',
-  ruleCardStatus: 'sider.cards.rules',
-  resourceCardStatus: 'sider.cards.resources',
-  overrideCardStatus: 'sider.cards.override',
-  connectionCardStatus: 'sider.cards.connections',
-  mihomoCoreCardStatus: 'sider.cards.core',
-  dnsCardStatus: 'sider.cards.dns',
-  sniffCardStatus: 'sider.cards.sniff',
-  logCardStatus: 'sider.cards.logs',
-  networkCardStatus: 'sider.cards.network',
-  usageCardStatus: 'sider.cards.traffic',
-  substoreCardStatus: 'sider.cards.substore'
-}
 
 const sizeMap: Record<string, string> = {
   'col-span-2': 'sider.size.large',
@@ -32,8 +15,40 @@ const sizeMap: Record<string, string> = {
 const SiderConfig: FC = () => {
   const { t } = useTranslation()
   const { appConfig, patchAppConfig } = useAppConfig()
+  const dockerMode = isDockerRuntime()
 
-  const cardStatus = {
+  const titleMap: Record<string, string> = {
+    gatewayCardStatus: 'sider.cards.gateway',
+    sysnetCardStatus: 'sider.cards.sysnet',
+    sbwebCardStatus: 'sider.cards.sbweb',
+    tesseraCardStatus: 'sider.cards.tessera',
+    sysproxyCardStatus: 'sider.cards.systemProxy',
+    tunCardStatus: 'sider.cards.tun',
+    profileCardStatus: 'sider.cards.profiles',
+    proxyCardStatus: 'sider.cards.proxies',
+    ruleCardStatus: 'sider.cards.rules',
+    resourceCardStatus: 'sider.cards.resources',
+    overrideCardStatus: 'sider.cards.override',
+    connectionCardStatus: 'sider.cards.connections',
+    mihomoCoreCardStatus: 'sider.cards.core',
+    dnsCardStatus: 'sider.cards.dns',
+    sniffCardStatus: 'sider.cards.sniff',
+    logCardStatus: 'sider.cards.logs',
+    networkCardStatus: 'sider.cards.network',
+    usageCardStatus: 'sider.cards.traffic',
+    substoreCardStatus: 'sider.cards.substore',
+    applianceCardStatus: dockerMode ? 'sider.cards.applianceDocker' : 'sider.cards.appliance'
+  }
+
+  const cardStatus: Record<string, CardStatus> = {
+    ...(!dockerMode
+      ? {
+          gatewayCardStatus: appConfig?.gatewayCardStatus || 'col-span-1',
+          sysnetCardStatus: appConfig?.sysnetCardStatus || 'col-span-1',
+          sbwebCardStatus: appConfig?.sbwebCardStatus || 'col-span-1'
+        }
+      : {}),
+    tesseraCardStatus: appConfig?.tesseraCardStatus || (dockerMode ? 'col-span-2' : 'col-span-1'),
     sysproxyCardStatus: appConfig?.sysproxyCardStatus || 'col-span-1',
     tunCardStatus: appConfig?.tunCardStatus || 'col-span-1',
     profileCardStatus: appConfig?.profileCardStatus || 'col-span-2',
@@ -48,7 +63,8 @@ const SiderConfig: FC = () => {
     logCardStatus: appConfig?.logCardStatus || 'col-span-1',
     networkCardStatus: appConfig?.networkCardStatus || 'col-span-1',
     usageCardStatus: appConfig?.usageCardStatus || 'col-span-1',
-    substoreCardStatus: appConfig?.substoreCardStatus || 'col-span-1'
+    substoreCardStatus: appConfig?.substoreCardStatus || 'col-span-1',
+    applianceCardStatus: appConfig?.applianceCardStatus || 'col-span-2'
   }
 
   const cardStatusEntries = Object.entries(cardStatus)

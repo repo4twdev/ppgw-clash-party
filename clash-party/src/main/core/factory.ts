@@ -1,6 +1,6 @@
 import { copyFile, mkdir, readFile, stat } from 'fs/promises'
 import vm from 'vm'
-import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, writeFileSync } from 'fs'
 import path from 'path'
 import { isIP } from 'net'
 import {
@@ -38,8 +38,14 @@ import { isLocalProfile } from '../../shared/local-config'
 import {
   agentGetGatewayConfig,
   agentGetTesseraSummary,
-  type ITesseraConfigSummary
+  isDockerMode
 } from '../gateway/agentClient'
+import {
+  extractRemoteHost,
+  readTesseraConfigSummary,
+  resolveTesseraConfigPath,
+  type ITesseraConfigSummary
+} from '../gateway/dockerTessera'
 import { applyGatewayDnsBurn } from '../gateway/dnsBurn'
 import { evaluateDnsOverrideGuard, type DnsOverrideGuardResult } from './dnsOverrideGuard'
 
@@ -191,114 +197,16 @@ function normalizeFakeIpDomainEntry(raw: string): string | null {
   return `+.${stripped}`
 }
 
-function extractRemoteHost(rawRemote: string): string | null {
-  const s = rawRemote.trim()
-  if (!s) return null
-  let host = s
-  if (s.startsWith('[')) {
-    const end = s.indexOf(']')
-    if (end > 1) {
-      host = s.slice(1, end)
-    }
-  } else {
-    const firstColon = s.indexOf(':')
-    const lastColon = s.lastIndexOf(':')
-    if (firstColon !== -1 && firstColon === lastColon) {
-      host = s.slice(0, lastColon)
-    }
-  }
-  host = host.trim().toLowerCase()
-  if (!host || host === 'localhost' || isIP(host) !== 0) {
-    return null
-  }
-  return host
-}
+export { readTesseraConfigSummary }
 
-export function readTesseraConfigSummary(
-  configPath = process.env.PPGW_TESSERA_CONFIG || '/etc/ppgw/tessera/client.json'
-): ITesseraConfigSummary {
-  try {
-    let resolvedPath = configPath
-    if (!existsSync(resolvedPath) && !process.env.PPGW_TESSERA_CONFIG) {
-      const legacyPath = '/etc/ppgw/tessera.json'
-      if (existsSync(legacyPath)) {
-        resolvedPath = legacyPath
-      }
-    }
-    if (!existsSync(resolvedPath)) {
-      return { domains: [], decoders: [], groups: [] }
-    }
-    const parsed = JSON.parse(readFileSync(resolvedPath, 'utf-8')) as {
-      upstreams?: Array<{ server?: unknown }>
-      decoders?: Array<{
-        name?: unknown
-        paths?: Array<{
-          remote?: unknown
-          cover_tls?: { server_name?: unknown; ws_host?: unknown }
-        }>
-      }>
-      routing?: {
-        decoder_groups?: Array<{ name?: unknown }>
-      }
-    }
-    const domains = new Set<string>()
-    const decoders: string[] = []
-    const groups: string[] = []
-    const addCandidate = (val: unknown): void => {
-      if (typeof val !== 'string') return
-      const host = extractRemoteHost(val)
-      if (host) domains.add(host)
-    }
-    if (Array.isArray(parsed.upstreams)) {
-      for (const u of parsed.upstreams) {
-        addCandidate(u?.server)
-      }
-    }
-    if (Array.isArray(parsed.decoders)) {
-      for (const dec of parsed.decoders) {
-        if (typeof dec?.name === 'string') {
-          const name = dec.name.trim()
-          if (name && !decoders.includes(name)) {
-            decoders.push(name)
-          }
-        }
-        if (!Array.isArray(dec?.paths)) continue
-        for (const p of dec.paths) {
-          addCandidate(p?.remote)
-          addCandidate(p?.cover_tls?.server_name)
-          addCandidate(p?.cover_tls?.ws_host)
-        }
-      }
-    }
-    if (Array.isArray(parsed.routing?.decoder_groups)) {
-      for (const grp of parsed.routing.decoder_groups) {
-        if (typeof grp?.name === 'string') {
-          const name = grp.name.trim()
-          if (name && !groups.includes(name)) {
-            groups.push(name)
-          }
-        }
-      }
-    }
-    return {
-      domains: Array.from(domains).sort(),
-      decoders,
-      groups
-    }
-  } catch {
-    return { domains: [], decoders: [], groups: [] }
-  }
-}
-
-export function readTesseraRemoteDomains(
-  configPath = process.env.PPGW_TESSERA_CONFIG || '/etc/ppgw/tessera/client.json'
-): string[] {
+export function readTesseraRemoteDomains(configPath = resolveTesseraConfigPath()): string[] {
   return readTesseraConfigSummary(configPath).domains
 }
 
 async function resolveTesseraConfigSummary(): Promise<ITesseraConfigSummary> {
-  const local = readTesseraConfigSummary()
+  const local = readTesseraConfigSummary(resolveTesseraConfigPath())
   if (
+    isDockerMode() ||
     local.domains.length > 0 ||
     local.decoders.length > 0 ||
     local.groups.length > 0 ||
@@ -327,15 +235,87 @@ async function resolveTesseraConfigSummary(): Promise<ITesseraConfigSummary> {
   }
 }
 
-const TESSERA_ELIGIBLE_GROUP_TYPES = new Set([
-  'select',
-  'url-test',
-  'fallback',
-  'load-balance',
-  'smart'
-])
-
 const BUILTIN_GROUP_TARGETS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'])
+
+export interface ManagedTesseraPlan {
+  groupName: string
+  autoNodeName: string
+  pinnedNodes: Array<{ name: string; target: string }>
+  allProxyNames: string[]
+  allOutbounds: string[]
+}
+
+export function buildManagedTesseraPlan(
+  summary?: Pick<ITesseraConfigSummary, 'decoders' | 'groups'>
+): ManagedTesseraPlan {
+  const pinnedNodes: Array<{ name: string; target: string }> = []
+  const seenTargets = new Set<string>()
+  const pushTarget = (raw: string): void => {
+    const t = raw.trim()
+    if (!t || t.length > 200 || seenTargets.has(t)) return
+    seenTargets.add(t)
+    pinnedNodes.push({ name: `TESSERA-${t}`, target: t })
+  }
+  for (const dec of summary?.decoders || []) pushTarget(dec)
+  for (const grp of summary?.groups || []) pushTarget(grp)
+
+  const groupName = 'TESSERA'
+  const autoNodeName = 'TESSERA-AUTO'
+  const allProxyNames = [autoNodeName, ...pinnedNodes.map((n) => n.name)]
+  const allOutbounds = [groupName, ...allProxyNames]
+  return { groupName, autoNodeName, pinnedNodes, allProxyNames, allOutbounds }
+}
+
+export async function resolveActiveTesseraRuntimeContext(): Promise<{
+  enabled: boolean
+  gwCfg: IGatewayConfig
+  summary: ITesseraConfigSummary
+  plan: ManagedTesseraPlan
+}> {
+  const emptySummary: ITesseraConfigSummary = { domains: [], decoders: [], groups: [] }
+  const gwCfg = await agentGetGatewayConfig()
+  if (!gwCfg.tessera_enable || gwCfg.tessera_mihomo_node === false) {
+    return {
+      enabled: false,
+      gwCfg,
+      summary: emptySummary,
+      plan: buildManagedTesseraPlan(emptySummary)
+    }
+  }
+  const summary = await resolveTesseraConfigSummary()
+  return {
+    enabled: true,
+    gwCfg,
+    summary,
+    plan: buildManagedTesseraPlan(summary)
+  }
+}
+
+const REGION_MATCHERS: Array<{ code: string; re: RegExp }> = [
+  { code: 'HK', re: /(?:🇭🇰|香港|hong\s*kong|(?<![a-z])hk(?![a-z]))/i },
+  { code: 'JP', re: /(?:🇯🇵|日本|japan|(?<![a-z])jp(?![a-z]))/i },
+  { code: 'US', re: /(?:🇺🇸|美国|美國|united\s*states|(?<![a-z])us(?:a|[-_]?(?:west|east)|[-_][we])?(?![a-z]))/i },
+  { code: 'SG', re: /(?:🇸🇬|新加坡|狮城|獅城|singapore|(?<![a-z])sg(?![a-z]))/i },
+  { code: 'TW', re: /(?:🇹🇼|台湾|台灣|taiwan|(?<![a-z])tw(?![a-z]))/i },
+  { code: 'KR', re: /(?:🇰🇷|韩国|韓國|korea|(?<![a-z])kr(?![a-z]))/i },
+  { code: 'UK', re: /(?:🇬🇧|英国|英國|united\s*kingdom|britain|(?<![a-z])(?:uk|gb)(?![a-z]))/i },
+  { code: 'DE', re: /(?:🇩🇪|德国|德國|germany|(?<![a-z])de(?![a-z]))/i }
+]
+
+export function detectSingleRegionCode(name: string): string | null {
+  const trimmed = name.trim()
+  if (!trimmed) return null
+  let matched: string | null = null
+  for (const { code, re } of REGION_MATCHERS) {
+    if (re.test(trimmed)) {
+      if (matched !== null && matched !== code) {
+        return null
+      }
+      matched = code
+    }
+  }
+  return matched
+}
 
 export function applyTesseraMihomoNode(
   profile: IMihomoConfig,
@@ -346,23 +326,23 @@ export function applyTesseraMihomoNode(
     return
   }
   const socksPort = Number(gwCfg.tessera_socks_port) || 10800
+  const plan = buildManagedTesseraPlan(summary)
+
   const proxies = Array.isArray(profile.proxies)
     ? ([...profile.proxies] as Array<Record<string, unknown>>)
     : []
-  const existingNames = new Set(
+  const existingProxyNames = new Set(
     proxies
       .filter((p) => p && typeof p === 'object')
       .map((p) => String(p.name || '').trim())
       .filter(Boolean)
   )
 
-  const injectedNames: string[] = []
   const ensureSocksNode = (nodeName: string, targetUsername?: string): void => {
-    injectedNames.push(nodeName)
-    if (existingNames.has(nodeName)) {
+    if (existingProxyNames.has(nodeName)) {
       return
     }
-    existingNames.add(nodeName)
+    existingProxyNames.add(nodeName)
     proxies.push({
       name: nodeName,
       type: 'socks5',
@@ -373,53 +353,99 @@ export function applyTesseraMihomoNode(
     })
   }
 
-  // 1. Global smart auto-routing node
-  ensureSocksNode('TESSERA')
-
-  // 2. Per-decoder & per-decoder-group pinned nodes (strict single-decoder/group selection via RFC 1929 username)
-  const pinnedTargets: string[] = []
-  for (const dec of summary?.decoders || []) {
-    const t = dec.trim()
-    if (t && t.length <= 200 && !pinnedTargets.includes(t)) {
-      pinnedTargets.push(t)
-    }
+  // 1. Inject TESSERA-AUTO + per-decoder/per-group SOCKS5 proxies at top level
+  ensureSocksNode(plan.autoNodeName)
+  for (const { name, target } of plan.pinnedNodes) {
+    ensureSocksNode(name, target)
   }
-  for (const grp of summary?.groups || []) {
-    const t = grp.trim()
-    if (t && t.length <= 200 && !pinnedTargets.includes(t)) {
-      pinnedTargets.push(t)
-    }
-  }
-  for (const target of pinnedTargets) {
-    ensureSocksNode(`TESSERA-${target}`, target)
-  }
-
   profile.proxies = proxies as unknown as IMihomoConfig['proxies']
 
-  if (Array.isArray(profile['proxy-groups'])) {
-    profile['proxy-groups'] = (profile['proxy-groups'] as Array<Record<string, unknown>>).map(
-      (grp) => {
-        if (!grp || typeof grp !== 'object') return grp
-        const gType = String(grp.type || '').toLowerCase()
-        if (!TESSERA_ELIGIBLE_GROUP_TYPES.has(gType) || !Array.isArray(grp.proxies)) {
-          return grp
-        }
-        const entries = grp.proxies.map((x) => String(x))
-        const hasSelectableNode = entries.some((x) => !BUILTIN_GROUP_TARGETS.has(x.toUpperCase()))
-        if (!hasSelectableNode) {
-          return grp
-        }
-        const toAppend = injectedNames.filter((n) => !entries.includes(n))
-        if (toAppend.length === 0) {
-          return grp
-        }
-        return {
-          ...grp,
-          proxies: [...entries, ...toAppend]
-        }
+  const rawGroups = Array.isArray(profile['proxy-groups'])
+    ? ([...profile['proxy-groups']] as Array<Record<string, unknown>>)
+    : []
+  const existingGroupNames = new Set(
+    rawGroups
+      .filter((g) => g && typeof g === 'object')
+      .map((g) => String(g.name || '').trim())
+      .filter(Boolean)
+  )
+
+  const canCreateTesseraGroup =
+    !existingGroupNames.has(plan.groupName) && !existingProxyNames.has(plan.groupName)
+  const groupTargetName = existingProxyNames.has(plan.groupName) ? plan.autoNodeName : plan.groupName
+
+  // 2. Precision injection into existing `select` groups without filter/include-all
+  const updatedGroups = rawGroups.map((grp) => {
+    if (!grp || typeof grp !== 'object') return grp
+    const gName = String(grp.name || '').trim()
+    const gType = String(grp.type || '').toLowerCase()
+    if (gName === plan.groupName || gType !== 'select') {
+      return grp
+    }
+    // Preserve groups using native regex/include-all filtering so Mihomo matches TESSERA-<region> natively
+    if (
+      grp.filter ||
+      grp['exclude-filter'] ||
+      grp['include-all'] ||
+      grp['include-all-proxies'] ||
+      grp['include-all-providers']
+    ) {
+      return grp
+    }
+
+    const entries = Array.isArray(grp.proxies) ? grp.proxies.map((x) => String(x)) : []
+    const hasUseProviders = Array.isArray(grp.use) && grp.use.length > 0
+    const hasSelectableNode = entries.some((x) => !BUILTIN_GROUP_TARGETS.has(x.toUpperCase()))
+    const isFreshDefaultProxy =
+      gName.toUpperCase() === 'PROXY' &&
+      entries.length > 0 &&
+      !hasSelectableNode &&
+      !hasUseProviders
+
+    if (!hasSelectableNode && !hasUseProviders && !isFreshDefaultProxy) {
+      return grp
+    }
+
+    const grpRegion = detectSingleRegionCode(gName)
+    let candidates: string[]
+    if (grpRegion !== null) {
+      candidates = plan.pinnedNodes
+        .filter((n) => detectSingleRegionCode(n.target) === grpRegion)
+        .map((n) => n.name)
+    } else {
+      candidates = [groupTargetName, ...plan.pinnedNodes.map((n) => n.name)]
+    }
+
+    const dedupCandidates: string[] = []
+    for (const c of candidates) {
+      if (c && !entries.includes(c) && !dedupCandidates.includes(c)) {
+        dedupCandidates.push(c)
       }
-    ) as unknown as IMihomoConfig['proxy-groups']
+    }
+    if (dedupCandidates.length === 0) {
+      return grp
+    }
+
+    return {
+      ...grp,
+      proxies: isFreshDefaultProxy
+        ? [...dedupCandidates, ...entries]
+        : [...entries, ...dedupCandidates]
+    }
+  })
+
+  // 3. Inject dedicated `TESSERA` select group if neither proxy nor group already claims that name
+  if (canCreateTesseraGroup) {
+    const tesseraGroup: Record<string, unknown> = {
+      name: plan.groupName,
+      type: 'select',
+      proxies: [plan.autoNodeName, ...plan.pinnedNodes.map((n) => n.name)]
+    }
+    const insertIdx = updatedGroups.length >= 1 ? 1 : 0
+    updatedGroups.splice(insertIdx, 0, tesseraGroup)
   }
+
+  profile['proxy-groups'] = updatedGroups as unknown as IMihomoConfig['proxy-groups']
 }
 
 function filterManagedGatewayListeners(
@@ -665,8 +691,33 @@ export async function generateProfile(
     if (profile['bind-address'] === '127.0.0.1' || profile['bind-address'] === 'localhost') {
       profile['bind-address'] = '*'
     }
+    let gwCfg = DEFAULT_GATEWAY_CONFIG
+    try {
+      gwCfg = { ...DEFAULT_GATEWAY_CONFIG, ...(await agentGetGatewayConfig()) }
+    } catch {
+      // Fall back to default gateway config if agent state is unavailable
+    }
+    if (gwCfg.tessera_enable) {
+      const tesseraPorts = new Set([
+        Number(gwCfg.tessera_socks_port) || 10800,
+        Number(gwCfg.tessera_web_port) || 19090
+      ])
+      if (profile['mixed-port'] && tesseraPorts.has(Number(profile['mixed-port']))) {
+        profile['mixed-port'] = tesseraPorts.has(7890) ? 7893 : 7890
+      }
+      if (profile['socks-port'] && tesseraPorts.has(Number(profile['socks-port']))) {
+        profile['socks-port'] = tesseraPorts.has(7891) ? 7894 : 7891
+      }
+      if (profile.port && tesseraPorts.has(Number(profile.port))) {
+        profile.port = tesseraPorts.has(7892) ? 7895 : 7892
+      }
+    }
     if (!profile['mixed-port'] && !profile['socks-port'] && !profile.port) {
       profile['mixed-port'] = 7890
+    }
+    if (gwCfg.tessera_enable && gwCfg.tessera_mihomo_node !== false) {
+      const tesseraSummary = await resolveTesseraConfigSummary()
+      applyTesseraMihomoNode(profile, gwCfg, tesseraSummary)
     }
   }
 

@@ -22,7 +22,7 @@ const isHeadlessGateway =
   process.env.PPGW_HEADLESS === '1' ||
   process.env.PPGW_KIOSK === '1' ||
   process.env.PPGW_PURE_NODE === '1'
-const DOCKER_HIDDEN_SIDER_CARDS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb', 'tessera'])
+const DOCKER_HIDDEN_SIDER_CARDS = new Set<SiderCardKey>(['gateway', 'sysnet', 'sbweb'])
 
 export const defaultConfig: IAppConfig = {
   useSubStore: true,
@@ -35,6 +35,11 @@ export const defaultConfig: IAppConfig = {
   subStoreBackendDownloadCron: '',
   subStoreBackendUploadCron: '',
   substoreCardStatus: 'col-span-1',
+  gatewayCardStatus: 'col-span-1',
+  sysnetCardStatus: 'col-span-1',
+  sbwebCardStatus: 'col-span-1',
+  tesseraCardStatus: isDockerMode ? 'col-span-2' : 'col-span-1',
+  applianceCardStatus: 'col-span-2',
   mcpEnabled: false,
   mcpPort: 28765,
   mcpToken: '',

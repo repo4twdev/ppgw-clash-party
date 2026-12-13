@@ -213,10 +213,17 @@ pub fn render_nftables(gw: &GatewayConfig, cn_ipv4_file: Option<&Path>) -> Strin
     s.push_str("\t\tiifname \"lo\" accept\n");
     s.push_str("\t\ttcp dport 17880 drop\n");
     s.push_str(&format!("\t\ttcp dport {} drop\n", gw.tessera_web_port));
-    s.push_str(&format!(
-        "\t\tmeta l4proto {{ tcp, udp }} th dport {} drop\n",
-        gw.tessera_socks_port
-    ));
+    if !gw.tessera_allow_lan {
+        s.push_str(&format!(
+            "\t\tmeta l4proto {{ tcp, udp }} th dport {} drop\n",
+            gw.tessera_socks_port
+        ));
+    } else if !proxy_cidrs.is_empty() {
+        s.push_str(&format!(
+            "\t\tip saddr != @proxy_acl meta l4proto {{ tcp, udp }} th dport {} drop\n",
+            gw.tessera_socks_port
+        ));
+    }
     if !gw.openport {
         s.push_str("\t\tmeta l4proto { tcp, udp } th dport 1080 drop\n");
     } else if !proxy_cidrs.is_empty() {
@@ -241,6 +248,7 @@ pub fn render_nftables(gw: &GatewayConfig, cn_ipv4_file: Option<&Path>) -> Strin
 fn append_uplink_policy_sections(
     out: &mut String,
     uplinks: &[(usize, &ExtraUplinkConfig)],
+    dedicated_iface: Option<&str>,
 ) {
     for &(_, up) in uplinks {
         let Ok(ip_net) = up.ipv4_address.trim().parse::<Ipv4Net>() else {
@@ -258,6 +266,11 @@ fn append_uplink_policy_sections(
                 up.route_table
             ));
         }
+    }
+    if uplinks.iter().any(|&(idx, _)| idx == 0) {
+        out.push_str(
+            "\n[RoutingPolicyRule]\nTable=254\nSuppressPrefixLength=0\nPriority=900\n",
+        );
     }
     for &(idx, up) in uplinks {
         let Ok(ip_net) = up.ipv4_address.trim().parse::<Ipv4Net>() else {
@@ -277,6 +290,15 @@ fn append_uplink_policy_sections(
                 1100 + idx
             ));
         }
+    }
+    if let (Some(iface), Some(&(first_idx, first_up))) = (dedicated_iface, uplinks.first())
+        && !first_up.ipv4_gateway.trim().is_empty()
+    {
+        out.push_str(&format!(
+            "\n[RoutingPolicyRule]\nOutgoingInterface={iface}\nTable={}\nPriority={}\n",
+            first_up.route_table,
+            1200 + first_idx
+        ));
     }
 }
 
@@ -303,7 +325,7 @@ fn render_uplink_network_file(iface: &str, uplinks: &[(usize, &ExtraUplinkConfig
             c.push_str(&format!("Address={addr}\n"));
         }
     }
-    append_uplink_policy_sections(&mut c, uplinks);
+    append_uplink_policy_sections(&mut c, uplinks, Some(iface));
     c
 }
 
@@ -434,7 +456,7 @@ pub fn render_networkd_files(
         }
 
         if !primary_uplinks.is_empty() {
-            append_uplink_policy_sections(&mut c, &primary_uplinks);
+            append_uplink_policy_sections(&mut c, &primary_uplinks, None);
         }
 
         c
@@ -622,6 +644,13 @@ mod tests {
         assert!(nft.contains("meta l4proto { tcp, udp } th dport 10800 drop"));
         assert!(nft.contains("fib saddr type local return"));
 
+        let mut lan_gw = gw.clone();
+        lan_gw.tessera_allow_lan = true;
+        lan_gw.proxy_cidr = "192.168.1.0/24".into();
+        let lan_nft = render_nftables(&lan_gw, None);
+        assert!(!lan_nft.contains("\t\tmeta l4proto { tcp, udp } th dport 10800 drop\n"));
+        assert!(lan_nft.contains("ip saddr != @proxy_acl meta l4proto { tcp, udp } th dport 10800 drop"));
+
         let mut bad_gw = gw.clone();
         bad_gw.tessera_enable = false;
         assert!(bad_gw.validate().is_err());
@@ -671,8 +700,11 @@ mod tests {
         assert!(eth1.1.contains("Address=192.168.10.2/24"));
         assert!(eth1.1.contains("Gateway=192.168.10.1"));
         assert!(eth1.1.contains("Table=201"));
+        assert!(eth1.1.contains("SuppressPrefixLength=0"));
         assert!(eth1.1.contains("From=192.168.10.2/32"));
         assert!(eth1.1.contains("FirewallMark=201"));
+        assert!(eth1.1.contains("OutgoingInterface=eth1"));
+        assert!(!br0.1.contains("OutgoingInterface="));
 
         let mut bad_net = net.clone();
         bad_net.extra_uplinks[0].route_table = 100;

@@ -36,7 +36,13 @@ pub struct GatewayConfig {
     /// Auto-inject local TESSERA (plus per-decoder TESSERA-<name>) SOCKS5 nodes into Mihomo proxy groups
     #[serde(default = "default_true")]
     pub tessera_mihomo_node: bool,
-    /// Local loopback SOCKS5 port for tessera-client (default 10800)
+    /// Expose tessera-client SOCKS5 port directly to LAN (0.0.0.0:<tessera_socks_port>, subject to proxy_cidr)
+    #[serde(default)]
+    pub tessera_allow_lan: bool,
+    /// Optional RFC 1929 password required for LAN clients connecting directly to tessera-client SOCKS5
+    #[serde(default)]
+    pub tessera_socks_password: String,
+    /// Local SOCKS5 port for tessera-client (default 10800)
     #[serde(default = "default_tessera_socks_port")]
     pub tessera_socks_port: u16,
     /// Local loopback Web UI port for tessera-client (default 19090)
@@ -95,6 +101,8 @@ impl Default for GatewayConfig {
             tessera_target: String::new(),
             tessera_enable: false,
             tessera_mihomo_node: true,
+            tessera_allow_lan: false,
+            tessera_socks_password: String::new(),
             tessera_socks_port: default_tessera_socks_port(),
             tessera_web_port: default_tessera_web_port(),
             topology: "static_route".into(),
@@ -160,6 +168,14 @@ impl GatewayConfig {
         }
         if self.tessera_socks_port == self.tessera_web_port {
             return Err("tessera_socks_port and tessera_web_port must be different".into());
+        }
+        if self.tessera_socks_password.len() > 255
+            || self
+                .tessera_socks_password
+                .chars()
+                .any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            return Err("tessera_socks_password must be <= 255 bytes without control newlines".into());
         }
         let cidr: ipnet::Ipv4Net = self
             .fake_cidr

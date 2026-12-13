@@ -53,6 +53,7 @@ import {
   stopSubStoreServer,
   syncSubStoreWithConfig
 } from './resolve/subStore'
+import { stopDockerTesseraProcess, syncDockerTesseraProcess } from './gateway/dockerTessera'
 
 async function getWindowsPowerShellMajorVersion(): Promise<number | null> {
   // 仅 PS 3.0+ 写入 \3\ 键（\1\ 键恒为 2.0，不可用）。
@@ -372,6 +373,7 @@ app
     app.once('will-quit', () => {
       stopSubStoreCron()
       void stopSubStoreServer()
+      void stopDockerTesseraProcess()
       void stopMcpServer()
       void stopWebServer()
     })
@@ -409,6 +411,11 @@ app
         await startSubStoreCron().catch((err) =>
           mainLogger.warn('Failed to start Sub-Store cron on boot', err)
         )
+        if (process.env.PPGW_DOCKER === '1') {
+          await syncDockerTesseraProcess().catch((err) =>
+            mainLogger.warn('Failed to start Docker TESSERA client on boot', err)
+          )
+        }
       })
       .catch((error) => {
         mainLogger.error('Failed to initialize background services', error)

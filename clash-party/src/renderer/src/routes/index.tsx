@@ -71,11 +71,7 @@ const routes = [
   },
   {
     path: '/tessera',
-    element: (
-      <DockerHiddenRoute>
-        <Tessera />
-      </DockerHiddenRoute>
-    )
+    element: <Tessera />
   },
   {
     path: '/appliance',

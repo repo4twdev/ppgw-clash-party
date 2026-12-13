@@ -293,19 +293,35 @@ impl AgentEnv {
             let _ = fs::remove_file(self.running_snapshot_path());
         }
 
-        let tessera_ports_changed = gw.tessera_socks_port != prev.tessera_socks_port
-            || gw.tessera_web_port != prev.tessera_web_port;
+        let tessera_restart_needed = gw.tessera_socks_port != prev.tessera_socks_port
+            || gw.tessera_web_port != prev.tessera_web_port
+            || gw.tessera_allow_lan != prev.tessera_allow_lan
+            || gw.tessera_socks_password != prev.tessera_socks_password;
         if gw.tessera_enable {
             atomic_write(&self.tessera_enabled_marker_path(), b"1\n")?;
+            let socks_bind_host = if gw.tessera_allow_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            };
+            let escaped_pw = gw
+                .tessera_socks_password
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
             let env_txt = format!(
-                "TESSERA_SOCKS_LISTEN=127.0.0.1:{}\nTESSERA_WEB_LISTEN=127.0.0.1:{}\n",
+                "TESSERA_SOCKS_LISTEN={socks_bind_host}:{}\nTESSERA_WEB_LISTEN=127.0.0.1:{}\nTESSERA_SOCKS_PASSWORD=\"{escaped_pw}\"\n",
                 gw.tessera_socks_port, gw.tessera_web_port
             );
             atomic_write(&self.tessera_env_path(), env_txt.as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.tessera_env_path(), fs::Permissions::from_mode(0o600));
+            }
             let tessera_cfg = self.tessera_config_path();
             if !tessera_cfg.exists() {
                 let standby = serde_json::json!({
-                    "socks5_listen": format!("127.0.0.1:{}", gw.tessera_socks_port),
+                    "socks5_listen": format!("{socks_bind_host}:{}", gw.tessera_socks_port),
                     "web_listen": format!("127.0.0.1:{}", gw.tessera_web_port),
                     "web_allow_iframe": true,
                     "upstreams": [],
@@ -356,7 +372,7 @@ impl AgentEnv {
             run_checked("/usr/sbin/nft", &["-f", &nft_path.to_string_lossy()])?;
 
             if gw.tessera_enable {
-                let tessera_action = if !prev.tessera_enable || tessera_ports_changed {
+                let tessera_action = if !prev.tessera_enable || tessera_restart_needed {
                     "restart"
                 } else {
                     "start"
@@ -445,6 +461,14 @@ impl AgentEnv {
         let resolv_text = render_resolv_conf(&net);
         let _ = write_resolv_conf(&self.resolv_conf_path(), resolv_text.as_bytes());
 
+        // Ensure systemd-networkd never purges TPROXY table 100 ip rules on reconfigure
+        let netd_conf_dir = self.resolve_path("/etc/systemd/networkd.conf.d");
+        let _ = fs::create_dir_all(&netd_conf_dir);
+        let _ = atomic_write(
+            &netd_conf_dir.join("10-ppgw.conf"),
+            b"[Network]\nManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n",
+        );
+
         // Clean old 10-ppgw-* / 11-ppgw-* / 12-ppgw-* / 20-ppgw-uplink-* files in /etc/systemd/network
         let netd_dir = self.networkd_dir();
         if let Ok(entries) = fs::read_dir(&netd_dir) {
@@ -519,6 +543,7 @@ impl AgentEnv {
                     .args(&reconf_targets)
                     .status();
             }
+            ensure_tproxy_policy_routing();
 
             // Wait briefly (up to ~1.5s) for systemd-networkd netlink address assignment to converge
             let expected_static = net.ipv4_address.trim();
@@ -749,6 +774,9 @@ impl AgentEnv {
                 }
             } else if rel_str == "data/auth/gateway.json" {
                 Some("etc/ppgw/gateway.json".into())
+            } else if rel_str == "data/tessera" || rel_str.starts_with("data/tessera/") {
+                let rest = rel_str.strip_prefix("data/tessera").unwrap_or("");
+                Some(format!("etc/ppgw/tessera{rest}"))
             } else if let Some(rest) = rel_str.strip_prefix("data/") {
                 let top = rest.split('/').next().unwrap_or("");
                 if top.is_empty() || is_transient_user_data_entry(top) {
@@ -1333,7 +1361,7 @@ fn cleanup_stale_uplink_policy_routing(
                 }
             }
             let is_managed_uplink_rule =
-                (1000..=1199).contains(&prio) || rule_table.is_some_and(|t| (201..=250).contains(&t));
+                (900..=1299).contains(&prio) || rule_table.is_some_and(|t| (201..=250).contains(&t));
             if is_managed_uplink_rule {
                 let prio_str = prio.to_string();
                 let _ = Command::new("ip")
@@ -1374,6 +1402,30 @@ fn cleanup_stale_uplink_policy_routing(
                 .status();
         }
     }
+}
+
+fn ensure_tproxy_policy_routing() {
+    let existing = Command::new("ip")
+        .args(["-4", "rule", "show"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if !existing.contains("fwmark 0x1 lookup 100") {
+        let _ = Command::new("ip")
+            .args(["-4", "rule", "add", "fwmark", "1", "lookup", "100", "priority", "100"])
+            .stderr(Stdio::null())
+            .status();
+    }
+    if !existing.contains("fwmark 0x2 lookup 100") {
+        let _ = Command::new("ip")
+            .args(["-4", "rule", "add", "fwmark", "2", "lookup", "100", "priority", "101"])
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = Command::new("ip")
+        .args(["-4", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "100"])
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn bring_physical_nics_up() {
@@ -2007,5 +2059,49 @@ mod tests {
         assert!(!resolv.contains("192.168.1.2"));
         assert!(!resolv.contains("192.168.1.51"));
         assert!(resolv.contains("nameserver 223.5.5.5"));
+    }
+
+    #[test]
+    fn docker_backup_import_migrates_tessera_config_to_etc_ppgw() {
+        let mut raw = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut raw, Compression::default());
+            let mut tar = tar::Builder::new(enc);
+
+            let append_bytes = |tar: &mut tar::Builder<GzEncoder<&mut Vec<u8>>>,
+                                path: &str,
+                                data: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, path, data).unwrap();
+            };
+
+            let gw_json = serde_json::to_vec(&GatewayConfig::default()).unwrap();
+            let client_json = br#"{"decoders":[{"name":"hk","psk":"secret"}]}"#;
+            let cfg_yaml = b"language: zh-CN\n";
+
+            append_bytes(&mut tar, "data/auth/gateway.json", &gw_json);
+            append_bytes(&mut tar, "data/tessera/client.json", client_json);
+            append_bytes(&mut tar, "data/config.yaml", cfg_yaml);
+
+            let enc = tar.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = AgentEnv {
+            root_dir: tmp.path().to_path_buf(),
+            dry_run: true,
+        };
+        let res = env.import_backup(&raw).expect("import docker backup");
+        assert!(res.ok);
+
+        assert!(env.tessera_config_path().is_file());
+        let restored_tessera = fs::read_to_string(env.tessera_config_path()).unwrap();
+        assert!(restored_tessera.contains("\"hk\""));
+        assert!(!env.clash_party_user_data_dir().join("tessera/client.json").exists());
+        assert!(env.clash_party_user_data_dir().join("config.yaml").is_file());
     }
 }

@@ -331,6 +331,8 @@ interface IAppConfig {
   subStoreBackendDownloadCron?: string
   subStoreBackendUploadCron?: string
   subStoreSiderPlacedNextToUsage?: boolean
+  gatewaySiderCompactLayoutMigrated?: boolean
+  dockerTesseraSiderAdded?: boolean
   mcpEnabled?: boolean
   mcpPort?: number
   mcpToken?: string

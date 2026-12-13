@@ -7,7 +7,7 @@ export PPGW_DATA_DIR="${PPGW_DATA_DIR:-/data}"
 export PPGW_WEB_PORT="${PPGW_WEB_PORT:-8080}"
 export NODE_ENV="${NODE_ENV:-production}"
 
-mkdir -p "${PPGW_DATA_DIR}/auth"
+mkdir -p "${PPGW_DATA_DIR}/auth" "${PPGW_DATA_DIR}/tessera"
 rm -f "${PPGW_MIHOMO_SOCK:-/tmp/ppgw-mihomo.sock}"
 
 if [ "$(id -u)" = "0" ] && { [ -n "${PUID:-}" ] || [ -n "${PGID:-}" ]; }; then

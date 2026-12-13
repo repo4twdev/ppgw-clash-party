@@ -58,4 +58,13 @@ describe('sider hover highlight & class helpers', () => {
     const merged = mergeSiderOrder([])
     expect(merged.indexOf('substore')).toBe(merged.indexOf('usage') + 1)
   })
+
+  it('pairs gateway, sysnet, sbweb, tessera at the top and places appliance at the very bottom', () => {
+    expect(DEFAULT_SIDER_ORDER.slice(0, 4)).toEqual(['gateway', 'sysnet', 'sbweb', 'tessera'])
+    expect(DEFAULT_SIDER_ORDER[DEFAULT_SIDER_ORDER.length - 1]).toBe('appliance')
+
+    const merged = mergeSiderOrder([])
+    expect(merged.slice(0, 4)).toEqual(['gateway', 'sysnet', 'sbweb', 'tessera'])
+    expect(merged[merged.length - 1]).toBe('appliance')
+  })
 })

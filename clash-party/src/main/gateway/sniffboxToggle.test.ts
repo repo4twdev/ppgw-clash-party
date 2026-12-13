@@ -393,8 +393,24 @@ describe('Sniffbox runtime toggle & Mihomo TPROXY takeover', () => {
       proxies: [
         { name: 'node1', type: 'ss', server: '1.1.1.1', port: 443, cipher: 'aes-128-gcm', password: 'pw' }
       ],
+      'proxy-providers': {
+        sub1: {
+          type: 'inline',
+          payload: [
+            { name: 'sub-node', type: 'ss', server: '1.1.1.2', port: 443, cipher: 'aes-128-gcm', password: 'pw' }
+          ]
+        }
+      },
       'proxy-groups': [
-        { name: 'PROXY', type: 'select', proxies: ['node1'] },
+        { name: 'PROXY', type: 'select', proxies: ['node1', '🇺🇸 美国自动'] },
+        { name: 'AI', type: 'select', proxies: ['🇺🇸 美国自动', 'node1'] },
+        { name: '🇺🇸 美国自动', type: 'url-test', proxies: ['node1'], url: 'https://www.gstatic.com/generate_204', interval: 300 },
+        { name: '🇯🇵 日本故障转移', type: 'fallback', proxies: ['node1'], url: 'https://www.gstatic.com/generate_204', interval: 300 },
+        { name: '🇭🇰 香港手动', type: 'select', proxies: ['node1'] },
+        { name: '🇭🇰 港台正则筛选', type: 'select', 'include-all': true, filter: '(?i)hk|港' },
+        { name: '📦 订阅集合手动', type: 'select', use: ['sub1'] },
+        { name: 'Daily Use', type: 'select', proxies: ['node1'] },
+        { name: '🇺🇸 美国手动', type: 'select', proxies: ['node1'] },
         { name: 'DIRECT_ONLY', type: 'select', proxies: ['DIRECT'] }
       ],
       rules: ['MATCH,PROXY']
@@ -420,7 +436,7 @@ describe('Sniffbox runtime toggle & Mihomo TPROXY takeover', () => {
     expect(parsed.proxies).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          name: 'TESSERA',
+          name: 'TESSERA-AUTO',
           type: 'socks5',
           server: '127.0.0.1',
           port: 10800,
@@ -455,12 +471,54 @@ describe('Sniffbox runtime toggle & Mihomo TPROXY takeover', () => {
         })
       ])
     )
-    const groups = parsed['proxy-groups'] as Array<{ name: string; proxies: string[] }>
+    const groups = parsed['proxy-groups'] as Array<{ name: string; type: string; proxies?: string[]; use?: string[] }>
+    // Dedicated TESSERA group exists and aggregates TESSERA-AUTO + decoders + decoder_groups
+    expect(groups.find((g) => g.name === 'TESSERA')).toMatchObject({
+      name: 'TESSERA',
+      type: 'select',
+      proxies: ['TESSERA-AUTO', 'TESSERA-hk', 'TESSERA-uswest', 'TESSERA-asia-pool']
+    })
+
+    // General / business select groups receive TESSERA + decoders
     expect(groups.find((g) => g.name === 'PROXY')?.proxies).toEqual(
       expect.arrayContaining(['TESSERA', 'TESSERA-hk', 'TESSERA-uswest', 'TESSERA-asia-pool'])
     )
-    expect(groups.find((g) => g.name === 'DIRECT_ONLY')?.proxies).not.toContain('TESSERA')
-    expect(groups.find((g) => g.name === 'DIRECT_ONLY')?.proxies).not.toContain('TESSERA-hk')
+    expect(groups.find((g) => g.name === 'AI')?.proxies).toEqual(
+      expect.arrayContaining(['TESSERA', 'TESSERA-hk', 'TESSERA-uswest', 'TESSERA-asia-pool'])
+    )
+    // Provider-only select group receives proxies array
+    expect(groups.find((g) => g.name === '📦 订阅集合手动')?.proxies).toEqual(
+      expect.arrayContaining(['TESSERA', 'TESSERA-hk', 'TESSERA-uswest', 'TESSERA-asia-pool'])
+    )
+
+    // Auto url-test & fallback groups MUST NOT be polluted with TESSERA*
+    expect(groups.find((g) => g.name === '🇺🇸 美国自动')?.proxies).toEqual(['node1'])
+    expect(groups.find((g) => g.name === '🇯🇵 日本故障转移')?.proxies).toEqual(['node1'])
+
+    // Single-region select group receives ONLY matching region decoder
+    expect(groups.find((g) => g.name === '🇭🇰 香港手动')?.proxies).toEqual(['node1', 'TESSERA-hk'])
+    expect(groups.find((g) => g.name === '🇺🇸 美国手动')?.proxies).toEqual(['node1', 'TESSERA-uswest'])
+
+    // English word "Use" in "Daily Use" MUST NOT be misclassified as US region
+    expect(groups.find((g) => g.name === 'Daily Use')?.proxies).toEqual([
+      'node1',
+      'TESSERA',
+      'TESSERA-hk',
+      'TESSERA-uswest',
+      'TESSERA-asia-pool'
+    ])
+    const { detectSingleRegionCode } = await import('../core/factory')
+    expect(detectSingleRegionCode('Daily Use')).toBeNull()
+    expect(detectSingleRegionCode('General Use')).toBeNull()
+    expect(detectSingleRegionCode('uswest')).toBe('US')
+    expect(detectSingleRegionCode('US-E')).toBe('US')
+    expect(detectSingleRegionCode('🇭🇰 香港 / 🇺🇸 美国')).toBeNull()
+
+    // include-all + filter group MUST NOT have explicit proxies injected (native filter handles matching)
+    expect(groups.find((g) => g.name === '🇭🇰 港台正则筛选')?.proxies).toBeUndefined()
+
+    // Direct-only group untouched
+    expect(groups.find((g) => g.name === 'DIRECT_ONLY')?.proxies).toEqual(['DIRECT'])
 
     expect(parsed.dns?.['fake-ip-filter']).toEqual(
       expect.arrayContaining([
@@ -480,5 +538,53 @@ describe('Sniffbox runtime toggle & Mihomo TPROXY takeover', () => {
     )
 
     validateWithMihomoCores(outPath, path.join(tempRoot, 'mihomo-work-tessera'))
+  })
+
+  it('prepends TESSERA on fresh default PROXY profile and avoids duplicates when Plan B proxies exist', async () => {
+    const tesseraCfgPath = path.join(tempRoot, 'tessera-fresh.json')
+    writeFileSync(
+      tesseraCfgPath,
+      JSON.stringify({
+        decoders: [{ name: 'hk', psk: 's', paths: [{ id: 1, name: 'p1', remote: '104.16.132.228:443' }] }]
+      }),
+      'utf-8'
+    )
+    process.env.PPGW_TESSERA_CONFIG = tesseraCfgPath
+    writeGatewayCfg({
+      sniffbox_enable: false,
+      tessera_enable: true,
+      tessera_mihomo_node: true,
+      tessera_socks_port: 10800,
+      dns_burn: false
+    })
+
+    // Fresh defaultProfile (PROXY has only DIRECT & REJECT)
+    mocks.getProfile.mockResolvedValue({
+      proxies: [
+        { name: 'TESSERA-hk', type: 'socks5', server: '127.0.0.1', port: 10800, username: 'hk', password: '1', udp: true }
+      ],
+      'proxy-groups': [
+        { name: 'PROXY', type: 'select', proxies: ['DIRECT', 'REJECT'] },
+        { name: 'FINAL', type: 'select', proxies: ['PROXY', 'DIRECT'] }
+      ],
+      rules: ['MATCH,FINAL']
+    })
+
+    const outPath = path.join(tempRoot, 'tessera-fresh-mihomo.yaml')
+    const { generateProfile } = await import('../core/factory')
+    await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+    const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+    const hkProxies = (parsed.proxies as Array<{ name: string }>).filter((p) => p.name === 'TESSERA-hk')
+    expect(hkProxies).toHaveLength(1)
+
+    const groups = parsed['proxy-groups'] as Array<{ name: string; proxies?: string[] }>
+    expect(groups.find((g) => g.name === 'PROXY')?.proxies).toEqual([
+      'TESSERA',
+      'TESSERA-hk',
+      'DIRECT',
+      'REJECT'
+    ])
+    validateWithMihomoCores(outPath, path.join(tempRoot, 'mihomo-work-tessera-fresh'))
   })
 })

@@ -92,7 +92,9 @@ const SAVED_ENV_KEYS = [
   'PPGW_DATA_DIR',
   'PPGW_FALLBACK_DIR',
   'PPGW_ALLOW_DNS_53',
-  'PPGW_AGENT_SOCK'
+  'PPGW_AGENT_SOCK',
+  'PPGW_TESSERA_BIN',
+  'PPGW_TESSERA_CONFIG'
 ] as const
 
 describe('Docker Proxy Edition backend behavior', () => {
@@ -303,6 +305,138 @@ describe('Docker Proxy Edition backend behavior', () => {
       )
       expect(mocks.applyGatewayDnsBurn).toHaveBeenCalledTimes(1)
     })
+
+    it('injects TESSERA nodes and groups from /data/tessera/client.json in Docker mode when tessera_enable is true', async () => {
+      process.env.PPGW_DOCKER = '1'
+      mkdirSync(path.join(state.dataDir, 'tessera'), { recursive: true })
+      writeFileSync(
+        path.join(state.dataDir, 'tessera', 'client.json'),
+        JSON.stringify({
+          decoders: [
+            { name: 'hk', psk: 'secret', paths: [{ id: 1, name: 'p1', remote: '104.16.1.1:443' }] }
+          ],
+          routing: { decoder_groups: [{ name: 'asia-pool', members: [{ decoder: 'hk' }] }] }
+        }),
+        'utf-8'
+      )
+      const { agentApplyGatewayConfig } = await import('./agentClient')
+      const { DEFAULT_GATEWAY_CONFIG } = await import('../../shared/gateway')
+      await agentApplyGatewayConfig({
+        ...DEFAULT_GATEWAY_CONFIG,
+        tessera_enable: true,
+        tessera_mihomo_node: true,
+        tessera_socks_port: 10800
+      })
+
+      mocks.getProfile.mockResolvedValueOnce({
+        proxies: [{ name: 'n1', type: 'ss', server: '1.1.1.1', port: 443, cipher: 'aes-128-gcm', password: 'pw' }],
+        'proxy-groups': [{ name: 'PROXY', type: 'select', proxies: ['n1'] }],
+        rules: ['MATCH,PROXY']
+      })
+
+      const outPath = path.join(tempRoot, 'docker-tessera-config.yaml')
+      const { generateProfile } = await import('../core/factory')
+      await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+      const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+      expect(parsed['routing-mark']).toBeUndefined()
+      expect(parsed.listeners).toBeUndefined()
+      expect(parsed.dns?.listen).toBeUndefined()
+      expect(mocks.applyGatewayDnsBurn).not.toHaveBeenCalled()
+      expect(parsed.proxies).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'TESSERA-AUTO', type: 'socks5', port: 10800 }),
+          expect.objectContaining({ name: 'TESSERA-hk', type: 'socks5', username: 'hk', port: 10800 }),
+          expect.objectContaining({ name: 'TESSERA-asia-pool', type: 'socks5', username: 'asia-pool', port: 10800 })
+        ])
+      )
+      const groups = parsed['proxy-groups'] as Array<{ name: string; proxies?: string[] }>
+      expect(groups.find((g) => g.name === 'TESSERA')?.proxies).toEqual([
+        'TESSERA-AUTO',
+        'TESSERA-hk',
+        'TESSERA-asia-pool'
+      ])
+    })
+  })
+
+  describe('Docker TESSERA Supervisor (dockerTessera.ts)', () => {
+    it('spawns, passes LAN flags + env password, writes standby client.json, and stops cleanly', async () => {
+      process.env.PPGW_DOCKER = '1'
+      const { createServer } = await import('net')
+      const pickFreePort = (): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const s = createServer()
+          s.listen(0, '127.0.0.1', () => {
+            const addr = s.address()
+            const port = typeof addr === 'object' && addr ? addr.port : 19090
+            s.close((err) => (err ? reject(err) : resolve(port)))
+          })
+        })
+      const webPort = await pickFreePort()
+      const socksPort = await pickFreePort()
+
+      const recordPath = path.join(tempRoot, 'tessera-spawn-record.json')
+      const stubBinPath = path.join(tempRoot, 'fake-tessera-client.js')
+      writeFileSync(
+        stubBinPath,
+        [
+          '#!/usr/bin/env node',
+          "const fs = require('fs');",
+          "const http = require('http');",
+          "const args = process.argv.slice(2);",
+          "const webIdx = args.indexOf('-web');",
+          "const webAddr = webIdx >= 0 ? args[webIdx + 1] : '127.0.0.1:19090';",
+          "const [host, portStr] = webAddr.split(':');",
+          `fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({ args, pw: process.env.TESSERA_SOCKS_PASSWORD || '' }));`,
+          'const srv = http.createServer((_req, res) => { res.writeHead(200); res.end("{}"); });',
+          'srv.listen(Number(portStr), host);',
+          "const shutdown = () => srv.close(() => process.exit(0));",
+          "process.on('SIGTERM', shutdown);",
+          "process.on('SIGINT', shutdown);"
+        ].join('\n'),
+        { mode: 0o755 }
+      )
+      process.env.PPGW_TESSERA_BIN = stubBinPath
+
+      const { syncDockerTesseraProcess, stopDockerTesseraProcess, isDockerTesseraRunning, resolveTesseraConfigPath } =
+        await import('./dockerTessera')
+      const { DEFAULT_GATEWAY_CONFIG } = await import('../../shared/gateway')
+
+      try {
+        await syncDockerTesseraProcess({
+          ...DEFAULT_GATEWAY_CONFIG,
+          tessera_enable: true,
+          tessera_allow_lan: true,
+          tessera_socks_port: socksPort,
+          tessera_web_port: webPort,
+          tessera_socks_password: 'docker-lan-secret'
+        })
+
+        expect(isDockerTesseraRunning()).toBe(true)
+        const cfgPath = resolveTesseraConfigPath()
+        expect(existsSync(cfgPath)).toBe(true)
+        const recorded = JSON.parse(readFileSync(recordPath, 'utf-8')) as {
+          args: string[]
+          pw: string
+        }
+        expect(recorded.pw).toBe('docker-lan-secret')
+        expect(recorded.args).toEqual(
+          expect.arrayContaining([
+            '-c',
+            cfgPath,
+            '-socks5',
+            `0.0.0.0:${socksPort}`,
+            '-socks5-skip-loopback-auth',
+            '-web',
+            `127.0.0.1:${webPort}`,
+            '-web-allow-iframe'
+          ])
+        )
+      } finally {
+        await stopDockerTesseraProcess()
+        expect(isDockerTesseraRunning()).toBe(false)
+      }
+    })
   })
 
   describe('Docker Backup Export/Import & Factory Reset (agentClient.ts)', () => {
@@ -317,6 +451,12 @@ describe('Docker Proxy Edition backend behavior', () => {
       writeFileSync(
         path.join(state.dataDir, 'sub-store-data', 'sub-store.json'),
         '{"subs":[{"name":"MySub"}]}\n',
+        'utf-8'
+      )
+      mkdirSync(path.join(state.dataDir, 'tessera'), { recursive: true })
+      writeFileSync(
+        path.join(state.dataDir, 'tessera', 'client.json'),
+        '{"decoders":[{"name":"hk","psk":"s"}]}\n',
         'utf-8'
       )
       mkdirSync(path.join(state.dataDir, 'substore'), { recursive: true })
@@ -354,6 +494,9 @@ describe('Docker Proxy Edition backend behavior', () => {
       expect(
         readFileSync(path.join(state.dataDir, 'sub-store-data', 'sub-store.json'), 'utf-8')
       ).toBe('{"subs":[{"name":"MySub"}]}\n')
+      expect(readFileSync(path.join(state.dataDir, 'tessera', 'client.json'), 'utf-8')).toBe(
+        '{"decoders":[{"name":"hk","psk":"s"}]}\n'
+      )
       expect(existsSync(path.join(state.dataDir, 'substore', 'sub-store.bundle.js'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'work', 'config.yaml'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'cache', 'blob'))).toBe(false)
@@ -369,6 +512,7 @@ describe('Docker Proxy Edition backend behavior', () => {
       expect(existsSync(path.join(state.dataDir, 'config.yaml'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'profiles', 'sub.yaml'))).toBe(false)
       expect(existsSync(path.join(state.dataDir, 'sub-store-data', 'sub-store.json'))).toBe(false)
+      expect(existsSync(path.join(state.dataDir, 'tessera', 'client.json'))).toBe(false)
       expect(mocks.initBasic).toHaveBeenCalledWith(true)
       const reseededCfg = await agentGetGatewayConfig()
       expect(verifyPassword('reset-new-password', reseededCfg.clash_web_password_hash)).toBe(true)
@@ -433,6 +577,60 @@ describe('Docker Proxy Edition backend behavior', () => {
         if (prevSock === undefined) delete process.env.PPGW_AGENT_SOCK
         else process.env.PPGW_AGENT_SOCK = prevSock
       }
+    })
+
+    it('validates tessera LAN password and ports in Docker mode', async () => {
+      process.env.PPGW_DOCKER = '1'
+      const { agentApplyGatewayConfig } = await import('./agentClient')
+      const { DEFAULT_GATEWAY_CONFIG } = await import('../../shared/gateway')
+
+      await expect(
+        agentApplyGatewayConfig({
+          ...DEFAULT_GATEWAY_CONFIG,
+          tessera_socks_password: 'a'.repeat(256)
+        })
+      ).rejects.toThrow(/255 bytes/)
+
+      await expect(
+        agentApplyGatewayConfig({
+          ...DEFAULT_GATEWAY_CONFIG,
+          tessera_socks_password: 'bad\npass'
+        })
+      ).rejects.toThrow(/control characters/)
+
+      await expect(
+        agentApplyGatewayConfig({
+          ...DEFAULT_GATEWAY_CONFIG,
+          tessera_socks_port: 19090,
+          tessera_web_port: 19090
+        })
+      ).rejects.toThrow(/different/)
+    })
+
+    it('shifts colliding Mihomo ports away from TESSERA ports in Docker mode', async () => {
+      process.env.PPGW_DOCKER = '1'
+      const { agentApplyGatewayConfig } = await import('./agentClient')
+      const { DEFAULT_GATEWAY_CONFIG } = await import('../../shared/gateway')
+      await agentApplyGatewayConfig({
+        ...DEFAULT_GATEWAY_CONFIG,
+        tessera_enable: true,
+        tessera_socks_port: 10800,
+        tessera_web_port: 19090
+      })
+
+      mocks.getControledMihomoConfig.mockResolvedValueOnce({
+        'mixed-port': 10800,
+        'socks-port': 19090,
+        port: 0
+      })
+      const outPath = path.join(tempRoot, 'docker-port-collision.yaml')
+      const { generateProfile } = await import('../core/factory')
+
+      await generateProfile(undefined, { outputPath: outPath, updateRuntimeConfig: false })
+
+      const parsed = parse(readFileSync(outPath, 'utf-8')) as IMihomoConfig
+      expect(parsed['mixed-port']).toBe(7890)
+      expect(parsed['socks-port']).toBe(7891)
     })
   })
 })

@@ -168,4 +168,18 @@ describe('compileLocalConfig', () => {
     const result = compileLocalConfig(draft)
     expect(result.errors.some((e) => e.includes('名称重复'))).toBe(true)
   })
+
+  it('accepts managed extraOutbounds in rules and dialer-proxy without colliding with imported proxies', () => {
+    const draft = draftWith({
+      modules: {
+        proxies: '- name: TESSERA-hk\n  type: socks5\n  server: 127.0.0.1\n  port: 10800\n- name: landing\n  type: ss\n  server: 1.1.1.1\n  port: 443\n  dialer-proxy: TESSERA-hk\n',
+        rules: '- DOMAIN-SUFFIX,openai.com,TESSERA-uswest\n- MATCH,TESSERA\n'
+      }
+    })
+    const result = compileLocalConfig(draft, {}, ['TESSERA', 'TESSERA-AUTO', 'TESSERA-hk', 'TESSERA-uswest'])
+    expect(result.errors).toEqual([])
+    expect(result.references.outbounds).toEqual(
+      expect.arrayContaining(['TESSERA', 'TESSERA-AUTO', 'TESSERA-hk', 'TESSERA-uswest', 'landing'])
+    )
+  })
 })

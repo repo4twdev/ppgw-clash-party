@@ -19,7 +19,8 @@ export function isObject(value: unknown): value is LocalObject {
 
 export function compileLocalConfig(
   draft: LocalDraft,
-  shared: LocalSharedConfig = {}
+  shared: LocalSharedConfig = {},
+  extraOutbounds: string[] = []
 ): LocalPreview {
   const errors: string[] = []
   const config: LocalObject = structuredClone(draft.preserved || {})
@@ -155,6 +156,12 @@ export function compileLocalConfig(
       if (typeof entry.type !== 'string') errors.push(`${kind} ${entry.name}: 缺少 type`)
       graph.set(entry.name, [])
     })
+  }
+  for (const extraName of extraOutbounds) {
+    const trimmed = extraName.trim()
+    if (trimmed && trimmed !== 'GLOBAL') {
+      outbounds.add(trimmed)
+    }
   }
   function outbound(value: unknown, location: string, owner?: string): void {
     if (typeof value !== 'string' || !outbounds.has(value))

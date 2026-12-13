@@ -874,4 +874,58 @@ describe('standalone subscription import and profile switching', () => {
       'https://example.test/linked.yaml'
     )
   })
+
+  it('fetches loopback TESSERA /api/clash/proxies without proxy and synthesizes standalone groups only when not a local source', async () => {
+    const pureTesseraYaml = [
+      'proxies:',
+      '  - name: "TESSERA-AUTO"',
+      '    type: socks5',
+      '    server: "127.0.0.1"',
+      '    port: 10800',
+      '    udp: true',
+      '  - name: "TESSERA-hk"',
+      '    type: socks5',
+      '    server: "127.0.0.1"',
+      '    port: 10800',
+      '    username: "hk"',
+      '    password: "1"',
+      '    udp: true',
+      ''
+    ].join('\n')
+
+    mocks.axiosGet.mockResolvedValue({
+      status: 200,
+      data: pureTesseraYaml,
+      headers: { 'content-disposition': 'inline; filename="tessera-proxies.yaml"' }
+    })
+
+    const standalone = await createProfile({
+      id: 'tessera-standalone',
+      type: 'remote',
+      url: 'http://127.0.0.1:19090/api/clash/proxies',
+      useProxy: true
+    })
+    expect(standalone.name).toBe('tessera-proxies.yaml')
+    expect(mocks.axiosGet).toHaveBeenLastCalledWith(
+      'http://127.0.0.1:19090/api/clash/proxies',
+      expect.objectContaining({ proxy: false })
+    )
+    const standaloneSaved = readFileSync(join(testDir, 'profiles', 'tessera-standalone.yaml'), 'utf8')
+    expect(standaloneSaved).toContain('proxy-groups:')
+    expect(standaloneSaved).toContain('TESSERA-hk')
+    expect(standaloneSaved).toContain('MATCH,FINAL')
+
+    await createProfile(
+      {
+        id: 'tessera-localsrc',
+        type: 'remote',
+        url: 'http://127.0.0.1:19090/api/clash/proxies',
+        useProxy: true
+      },
+      { isLocalSource: true }
+    )
+    const localSrcSaved = readFileSync(join(testDir, 'profiles', 'tessera-localsrc.yaml'), 'utf8')
+    expect(localSrcSaved).not.toContain('proxy-groups:')
+    expect(localSrcSaved).toContain('TESSERA-hk')
+  })
 })
