@@ -159,9 +159,64 @@ jobs:
             clash-party/dist/linux-web
           if-no-files-found: error
 
+  build-tessera:
+    name: Build TESSERA Client (Linux amd64)
+    needs: [check-release]
+    if: needs.check-release.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      built: ${{ steps.check-token.outputs.has_token }}
+    steps:
+      - name: Check TESSERA_TOKEN secret
+        id: check-token
+        env:
+          TESSERA_TOKEN: ${{ secrets.TESSERA_TOKEN }}
+        run: |
+          if [[ -n "${TESSERA_TOKEN}" ]]; then
+            echo "has_token=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::TESSERA_TOKEN secret is not set; skipping tessera-client bundling in appliance build."
+            echo "has_token=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout private tessera repository
+        if: steps.check-token.outputs.has_token == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: repo4twdev/tessera
+          ref: ${{ vars.TESSERA_REF || 'main' }}
+          token: ${{ secrets.TESSERA_TOKEN }}
+          path: tessera
+
+      - name: Compile static tessera-client binary
+        if: steps.check-token.outputs.has_token == 'true'
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/tessera-out"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/tessera:/src" \
+            -v "${GITHUB_WORKSPACE}/tessera-out:/out" \
+            -e CGO_ENABLED=0 \
+            -e GOOS=linux \
+            -e GOARCH=amd64 \
+            -w /src \
+            golang:1.27-alpine \
+            sh -euc '
+              for attempt in 1 2 3; do go mod download && break; sleep 2; done
+              go build -trimpath -ldflags="-s -w" -o /out/tessera-client-amd64 ./cmd/tessera-client
+              chmod 0755 /out/tessera-client-amd64
+            '
+
+      - name: Upload tessera-client artifact
+        if: steps.check-token.outputs.has_token == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tessera-binary-amd64
+          path: tessera-out/tessera-client-amd64
+          if-no-files-found: error
+
   build-appliance-images:
     name: Package Debian 12 BIOS+UEFI Images (.img.gz / .iso / .qcow2 / .vmdk / .vhdx / .upd)
-    needs: [build-rust, build-clash-party]
+    needs: [build-rust, build-clash-party, build-tessera]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -178,12 +233,20 @@ jobs:
           name: clash-party-dist
           path: clash-party/dist
 
+      - name: Download compiled tessera-client binary
+        if: needs.build-tessera.outputs.built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: tessera-binary-amd64
+          path: image-builder/.cache/downloads
+
       - name: Restore executable permissions
         run: |
           chmod +x sniffbox/target/release/sniffbox sniffbox/target/release/sb-agent
           chmod +x clash-party/dist/linux-unpacked/mihomo-party clash-party/dist/linux-unpacked/clash-party 2>/dev/null || true
           chmod +x clash-party/dist/linux-unpacked/resources/sidecar/mihomo* 2>/dev/null || true
           chmod +x clash-party/dist/linux-web/node clash-party/dist/linux-web/resources/sidecar/mihomo* 2>/dev/null || true
+          chmod +x image-builder/.cache/downloads/tessera-client-amd64 2>/dev/null || true
           chmod +x image-builder/scripts/*.sh
 
       - name: Reclaim runner disk space for OS image packaging
@@ -200,6 +263,7 @@ jobs:
           VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '0.1.0' }}
           BUILD_FORMATS: ${{ github.ref_type == 'tag' && 'all' || inputs.formats || 'all' }}
           BUILD_EDITION: ${{ github.ref_type == 'tag' && 'both' || inputs.edition || 'both' }}
+          REQUIRE_TESSERA: ${{ needs.build-tessera.outputs.built == 'true' && '1' || '0' }}
         run: |
           CLEAN_VER="${VERSION#v}"
           docker run --rm --privileged \
@@ -208,6 +272,7 @@ jobs:
             -e VERSION="${CLEAN_VER}" \
             -e FORMATS="${BUILD_FORMATS}" \
             -e BUILD_EDITION="${BUILD_EDITION}" \
+            -e REQUIRE_TESSERA="${REQUIRE_TESSERA}" \
             ppgw-appliance-builder \
             /bin/bash -euxc '
               if [[ "${BUILD_EDITION}" == "web" || "${BUILD_EDITION}" == "both" ]]; then
