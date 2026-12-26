@@ -117,7 +117,7 @@ if [[ "${EDITION}" == "web" ]]; then
   BASE_INSTALL_SCRIPT="$(cat <<'EOS'
 apt-get update
 apt-get install -y --no-install-recommends \
-  systemd systemd-sysv udev dbus kmod busybox \
+  systemd systemd-sysv systemd-timesyncd udev dbus kmod busybox \
   iproute2 nftables iputils-ping curl jq libstdc++6 openssh-server \
   cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
   __KERNEL_PKG__ initramfs-tools zstd
@@ -132,7 +132,7 @@ id -u cfdirect >/dev/null 2>&1 || useradd -r -u 7845 -g 7845 -s /usr/sbin/nologi
 groupadd -f -g 7846 tessera
 id -u tessera >/dev/null 2>&1 || useradd -r -u 7846 -g 7846 -s /usr/sbin/nologin tessera
 
-systemctl enable systemd-networkd.service
+systemctl enable systemd-networkd.service systemd-timesyncd.service
 systemctl disable ssh.service || true
 EOS
 )"
@@ -140,7 +140,7 @@ else
   BASE_INSTALL_SCRIPT="$(cat <<'EOS'
 apt-get update
 apt-get install -y --no-install-recommends \
-  systemd systemd-sysv udev dbus kmod busybox \
+  systemd systemd-sysv systemd-timesyncd udev dbus kmod busybox \
   iproute2 nftables iputils-ping curl jq libstdc++6 openssh-server \
   cloud-guest-utils gdisk e2fsprogs util-linux procps libcap2-bin hyperv-daemons \
   __KERNEL_PKG__ initramfs-tools zstd \
@@ -159,7 +159,7 @@ id -u cfdirect >/dev/null 2>&1 || useradd -r -u 7845 -g 7845 -s /usr/sbin/nologi
 groupadd -f -g 7846 tessera
 id -u tessera >/dev/null 2>&1 || useradd -r -u 7846 -g 7846 -s /usr/sbin/nologin tessera
 
-systemctl enable systemd-networkd.service
+systemctl enable systemd-networkd.service systemd-timesyncd.service
 systemctl disable ssh.service || true
 systemctl enable lightdm.service
 EOS
@@ -459,6 +459,9 @@ chmod 0750 /etc/ppgw/tessera
 printf '# Appliance default upstream DNS (managed by sb-agent)\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n' > /etc/resolv.conf
 
 systemctl enable ppgw-agent.service ppgw-sniffbox.service ppgw-tessera.service ppgw-clash-headless.service ppgw-zram.service
+# NTP sync is load-bearing: SS2022 upstreams reject handshakes when the clock drifts >30s.
+test -x /usr/lib/systemd/systemd-timesyncd
+systemctl is-enabled systemd-timesyncd.service
 systemctl mask systemd-networkd-wait-online.service e2scrub_reap.service e2scrub_all.timer apt-daily.timer apt-daily-upgrade.timer || true
 update-initramfs -c -k all
 INITRD_CHECK="$(ls -1 /boot/initrd.img-* | sort -V | tail -n1)"
