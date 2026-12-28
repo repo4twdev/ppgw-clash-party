@@ -203,6 +203,7 @@ export const defaultProfile: Partial<IMihomoConfig> = {
     'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
     'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
     'IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+    'GEOSITE,cn,DIRECT',
     'DOMAIN-SUFFIX,cn,DIRECT',
     'DOMAIN-SUFFIX,baidu.com,DIRECT',
     'DOMAIN-SUFFIX,qq.com,DIRECT',

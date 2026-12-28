@@ -631,6 +631,7 @@ const Profiles: React.FC = () => {
                         '  - DOMAIN-SUFFIX,local,DIRECT',
                         '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
                         '  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+                        '  - GEOSITE,cn,DIRECT',
                         '  - GEOIP,CN,DIRECT,no-resolve',
                         '  - MATCH,PROXY',
                         ''
